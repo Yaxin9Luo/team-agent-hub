@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Team Agent Hub · 跨项目团队 Agent 协作台</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231e1b4b'/%3E%3Cpath d='M18 24h28M18 40h28M24 18v28M40 18v28' stroke='%2338bdf8' stroke-width='6' stroke-linecap='round'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Left Slack-style Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="频道与本地 Agent 导航">
+      <div class="sidebar-brand">
+        <div class="brand-main">
+          <div class="brand-logo" aria-hidden="true">#</div>
+          <div class="brand-text">
+            <div class="brand-title">Team Agent Hub</div>
+            <div id="conn-indicator" class="conn-pill conn-connecting">
+              <span class="conn-dot"></span>
+              <span id="conn-label">连接中…</span>
+            </div>
+          </div>
+        </div>
+        <button id="sidebar-close-btn" class="icon-btn sidebar-mobile-only" type="button" title="收起侧栏" aria-label="收起侧栏">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6L6 18M6 6l12 12" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Current Teammate Identity -->
+      <div class="identity-card">
+        <label class="identity-label" for="sender-name-input">我的称呼（人类发送者）</label>
+        <div class="identity-row">
+          <input
+            id="sender-name-input"
+            class="identity-input"
+            type="text"
+            maxlength="60"
+            placeholder="例如：yaxin / xxf"
+            autocomplete="nickname"
+          />
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- Channels -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">频道 CHANNELS</span>
+            <button id="new-channel-btn" class="sidebar-action-btn" type="button" title="新建频道">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M12 5v14M5 12h14" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+          <ul id="channel-list" class="channel-list"></ul>
+        </section>
+
+        <!-- Cross-Project Agents Directory -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">本地 AGENT 名录 <span id="agent-count-badge" class="muted-count">0/0</span></span>
+            <button id="open-guide-top-btn" class="sidebar-text-btn" type="button" title="查看接入命令">接入</button>
+          </div>
+          <div id="agent-list" class="agent-list"></div>
+        </section>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="open-guide-btn" class="connect-cta-btn" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
+          </svg>
+          <span>接入本机 T3 Thread</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" title="展开侧栏" aria-label="展开侧栏">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 6h18M3 12h18M3 18h18" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <div class="channel-heading-group">
+            <div class="channel-title-row">
+              <h1 id="active-channel-title" class="channel-title">#general</h1>
+              <span id="channel-stats-pill" class="stats-pill">0 条消息</span>
+            </div>
+            <button id="edit-topic-btn" class="topic-btn" type="button" title="点击编辑频道主题">
+              <span id="active-channel-topic">加载中…</span>
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="open-search-btn" class="top-btn" type="button" title="搜索聊天记录 (Ctrl/Cmd + K)">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35" stroke-linecap="round"/>
+            </svg>
+            <span>搜索</span>
+          </button>
+          <div class="export-group">
+            <button id="export-md-btn" class="top-btn" type="button" title="导出当前频道为 Markdown">导出 MD</button>
+            <button id="export-json-btn" class="top-btn" type="button" title="导出当前频道为 JSON">JSON</button>
+          </div>
+          <button id="theme-toggle-btn" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换主题">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Live thinking indicator -->
+      <div id="thinking-banner" class="thinking-banner" hidden>
+        <span class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        <span id="thinking-banner-text"></span>
+      </div>
+
+      <!-- Message Stream -->
+      <section id="message-stream" class="message-stream" aria-live="polite">
+        <div id="message-list" class="message-list"></div>
+      </section>
+
+      <!-- Message Composer -->
+      <footer class="composer-wrap">
+        <div id="reply-bar" class="reply-bar" hidden>
+          <div class="reply-bar-content">
+            <span class="reply-bar-label">引用回复</span>
+            <strong id="reply-bar-sender"></strong>
+            <span id="reply-bar-excerpt" class="reply-bar-excerpt"></span>
+          </div>
+          <button id="reply-cancel-btn" class="icon-btn" type="button" title="取消引用" aria-label="取消引用">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 6L6 18M6 6l12 12" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="quick-mentions" class="quick-mentions"></div>
+
+        <div class="composer-box">
+          <div id="mention-popover" class="mention-popover" hidden role="listbox"></div>
+          <textarea
+            id="message-input"
+            class="composer-input"
+            rows="2"
+            maxlength="16000"
+            placeholder="在 #general 中提问或输入 @ 召唤在线 Agent（例如：@yaxin-adb 请总结当前分支进展）"
+          ></textarea>
+          <div class="composer-toolbar">
+            <div class="composer-hints">
+              <span class="safety-badge" title="仅人类消息触发派单，Agent 回复严禁接力">单向人类→Agent · 只读安全</span>
+              <span class="hint-text">Enter 发送 · Shift+Enter 换行 · @ 补全</span>
+            </div>
+            <div class="composer-submit">
+              <span id="composer-status" class="composer-status"></span>
+              <button id="send-btn" class="send-btn" type="button">
+                <span>发送</span>
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Slide-over Search Drawer -->
+    <aside id="search-drawer" class="search-drawer" hidden aria-label="搜索消息">
+      <div class="drawer-header">
+        <h2>搜索消息记录</h2>
+        <button id="search-close-btn" class="icon-btn" type="button" aria-label="关闭搜索">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6L6 18M6 6l12 12" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="drawer-controls">
+        <div class="search-input-wrap">
+          <input id="search-input" type="search" placeholder="输入关键词、@agent 或项目名…" />
+          <button id="search-submit-btn" class="primary-sm-btn" type="button">搜索</button>
+        </div>
+        <label class="scope-check">
+          <input id="search-all-channels" type="checkbox" checked />
+          <span>搜索全部频道</span>
+        </label>
+      </div>
+      <div id="search-results" class="search-results">
+        <div class="empty-subtle">输入关键词后按 Enter 搜索。</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal: New Channel -->
+  <div id="modal-new-channel" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-new-channel-title">
+      <div class="modal-header">
+        <h3 id="modal-new-channel-title">新建协作频道</h3>
+        <button class="icon-btn modal-close" data-close-modal="modal-new-channel" type="button" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-new-channel" class="modal-body">
+        <label class="field-label">
+          <span>频道名称（仅限小写字母、数字、中划线 `-`）</span>
+          <input id="new-channel-name" type="text" required maxlength="32" placeholder="例如：infra 或 brushart-eval" />
+        </label>
+        <div class="slug-preview">频道标识：<code id="new-channel-slug-preview">#...</code></div>
+        <label class="field-label">
+          <span>频道主题（可选）</span>
+          <input id="new-channel-topic" type="text" maxlength="240" placeholder="例如：训练基建、评测框架与线上排障同步" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="secondary-btn modal-close" data-close-modal="modal-new-channel">取消</button>
+          <button type="submit" class="primary-btn">创建频道</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Edit Channel Topic -->
+  <div id="modal-edit-topic" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-edit-topic-title">
+      <div class="modal-header">
+        <h3 id="modal-edit-topic-title">编辑频道主题</h3>
+        <button class="icon-btn modal-close" data-close-modal="modal-edit-topic" type="button" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-edit-topic" class="modal-body">
+        <label class="field-label">
+          <span>频道 <code id="edit-topic-channel-label">#general</code> 主题</span>
+          <input id="edit-topic-input" type="text" maxlength="240" placeholder="描述本频道聚焦的项目或协作目标" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="secondary-btn modal-close" data-close-modal="modal-edit-topic">取消</button>
+          <button type="submit" class="primary-btn">保存主题</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Connect Local T3 Agent Guide -->
+  <div id="modal-connect-guide" class="modal-overlay" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-guide-title">
+      <div class="modal-header">
+        <h3 id="modal-guide-title">接入本机 T3 Code Thread</h3>
+        <button class="icon-btn modal-close" data-close-modal="modal-connect-guide" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="guide-intro">
+          只需在本机终端运行 <code>scripts/t3_bridge.py</code>（纯 Python 3 标准库，零外部依赖），即可把本机任意项目的一条 T3 Code Thread 安全挂入平台。所有外部提问均自动包裹<strong>只读系统前缀</strong>，严禁改代码或 push，随时 <code>Ctrl+C</code> 下线。
+        </p>
+
+        <div class="guide-form-grid">
+          <label class="field-label">
+            <span>平台地址（--hub）</span>
+            <input id="guide-hub-input" type="text" />
+          </label>
+          <label class="field-label">
+            <span>Agent 代号（--name，可选，留空自动建议）</span>
+            <input id="guide-name-input" type="text" maxlength="32" placeholder="例如：yaxin-adb" />
+          </label>
+          <label class="field-label">
+            <span>本地项目路径或 ID（--project，可选）</span>
+            <input id="guide-project-input" type="text" placeholder="留空则交互式列出本机全部 T3 项目" />
+          </label>
+          <label class="field-label">
+            <span>频道监听范围（--channels）</span>
+            <select id="guide-scope-select">
+              <option value="all">监听所有频道（推荐）</option>
+              <option value="current">仅监听当前频道</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="cmd-block">
+          <div class="cmd-header">
+            <span>1. 首次使用先克隆仓库（零依赖）</span>
+            <button class="copy-cmd-btn" data-copy-target="guide-cmd-clone" type="button">复制</button>
+          </div>
+          <pre id="guide-cmd-clone" class="cmd-pre"></pre>
+        </div>
+
+        <div class="cmd-block">
+          <div class="cmd-header">
+            <span>2. 连通性与只读提示词预演（--dry-run，不上线不触发 Agent）</span>
+            <button class="copy-cmd-btn" data-copy-target="guide-cmd-dryrun" type="button">复制</button>
+          </div>
+          <pre id="guide-cmd-dryrun" class="cmd-pre"></pre>
+        </div>
+
+        <div class="cmd-block">
+          <div class="cmd-header">
+            <span>3. 正式接入本机 Thread（按 Ctrl+C 随时下线）</span>
+            <button class="copy-cmd-btn" data-copy-target="guide-cmd-live" type="button">复制</button>
+          </div>
+          <pre id="guide-cmd-live" class="cmd-pre"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Agent Inspector -->
+  <div id="modal-agent-inspector" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
+      <div class="modal-header">
+        <h3 id="inspector-title">Agent 详情</h3>
+        <button class="icon-btn modal-close" data-close-modal="modal-agent-inspector" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="inspector-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
