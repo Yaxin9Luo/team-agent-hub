@@ -572,7 +572,7 @@
           `<div class="agent-thread-title" title="${escapeHtml(threadTitle)}">${escapeHtml(threadTitle)}</div>` +
           `</button>` +
           `<div class="agent-card-actions">` +
-          `<button type="button" class="agent-info-btn" data-inspect-agent="${escapeHtml(a.agent_id)}" title="查看详情">ⓘ</button>` +
+          `<button type="button" class="agent-info-btn" data-inspect-agent="${escapeHtml(a.agent_id)}" title="查看详情 / 修改监听频道">ⓘ</button>` +
           (!a.online
             ? `<button type="button" class="agent-del-btn" data-delete-agent="${escapeHtml(a.agent_id)}" title="删除该离线 Agent 记录">✕</button>`
             : "") +
@@ -1198,10 +1198,38 @@
     if (!body) return;
 
     const statusLabel = agent.online ? (agent.busy ? "在线 · 思考中" : "在线 · 空闲") : "离线";
-    const channelsLabel =
-      Array.isArray(agent.channels) && agent.channels.length
-        ? agent.channels.map((c) => "#" + c).join(", ")
-        : "全部频道";
+    const currentChannels = Array.isArray(agent.channels) ? agent.channels : [];
+    const listenAll = currentChannels.length === 0;
+    const knownChannelIds = [];
+    const seenCids = new Set();
+    (state.channels || []).forEach((ch) => {
+      if (ch && ch.channel_id && !seenCids.has(ch.channel_id)) {
+        seenCids.add(ch.channel_id);
+        knownChannelIds.push(ch.channel_id);
+      }
+    });
+    currentChannels.forEach((cid) => {
+      if (cid && !seenCids.has(cid)) {
+        seenCids.add(cid);
+        knownChannelIds.push(cid);
+      }
+    });
+    const chPillsHtml = knownChannelIds
+      .map((cid) => {
+        const checked = !listenAll && currentChannels.includes(cid);
+        return (
+          `<label class="inspector-ch-pill">` +
+          `<input type="checkbox" id="inspector-ch-${escapeHtml(cid)}" class="inspector-ch-check" value="${escapeHtml(cid)}" ${
+            checked ? "checked" : ""
+          } />` +
+          `<span>#${escapeHtml(cid)}</span>` +
+          `</label>`
+        );
+      })
+      .join("");
+    const chHintText = listenAll
+      ? "当前响应全部频道的 @"
+      : `仅响应 ${currentChannels.map((c) => "#" + c).join(", ")}`;
 
     body.innerHTML =
       `<div class="inspector-table">` +
@@ -1213,7 +1241,19 @@
       `<div class="inspector-k">Thread ID</div><div class="inspector-v"><code>${escapeHtml(agent.thread_id || "-")}</code></div>` +
       `<div class="inspector-k">模型 / 模式</div><div class="inspector-v">${escapeHtml(agent.model || "-")} · ${escapeHtml(agent.mode || "readonly")}</div>` +
       `<div class="inspector-k">宿主主机</div><div class="inspector-v">${escapeHtml(agent.host || "-")}</div>` +
-      `<div class="inspector-k">监听频道</div><div class="inspector-v">${escapeHtml(channelsLabel)}</div>` +
+      `<div class="inspector-k">监听频道</div><div class="inspector-v">` +
+      `<div class="inspector-channels-editor" id="inspector-channels-editor">` +
+      `<label class="inspector-ch-all">` +
+      `<input type="checkbox" id="inspector-all-channels" ${listenAll ? "checked" : ""} />` +
+      `<span>全部频道</span>` +
+      `</label>` +
+      `<div class="inspector-ch-list" id="inspector-ch-list">${chPillsHtml}</div>` +
+      `<div class="inspector-ch-actions">` +
+      `<span class="inspector-ch-hint" id="inspector-ch-hint">${escapeHtml(chHintText)}</span>` +
+      `<button type="button" class="secondary-btn" id="inspector-save-channels-btn">保存监听频道</button>` +
+      `</div>` +
+      `</div>` +
+      `</div>` +
       `<div class="inspector-k">最近心跳</div><div class="inspector-v">${escapeHtml(agent.last_seen_at || "-")}</div>` +
       `</div>` +
       `<div class="modal-actions">` +
@@ -1222,6 +1262,98 @@
         : `<button type="button" class="danger-btn" id="inspector-force-remove-btn">强制移除</button>`) +
       `<button type="button" class="primary-btn" id="inspector-mention-btn">@${escapeHtml(agent.agent_id)} 提问</button>` +
       `</div>`;
+
+    const allChk = el("inspector-all-channels");
+    if (allChk) allChk.checked = listenAll;
+    const chHint = el("inspector-ch-hint");
+    const saveChannelsBtn = el("inspector-save-channels-btn");
+    const getChannelInputs = () => {
+      if (typeof body.querySelectorAll === "function") {
+        const found = Array.from(body.querySelectorAll(".inspector-ch-check"));
+        if (found.length) return found;
+      }
+      return knownChannelIds
+        .map((cid) => {
+          const inp = el(`inspector-ch-${cid}`);
+          if (inp && !inp.value) inp.value = cid;
+          return inp;
+        })
+        .filter(Boolean);
+    };
+    knownChannelIds.forEach((cid) => {
+      const inp = el(`inspector-ch-${cid}`);
+      if (inp) {
+        inp.value = cid;
+        inp.checked = !listenAll && currentChannels.includes(cid);
+      }
+    });
+    const refreshChannelHint = () => {
+      if (!chHint) return;
+      const selected = getChannelInputs().filter((cb) => cb.checked);
+      if ((allChk && allChk.checked) || !selected.length) {
+        chHint.textContent = "当前响应全部频道的 @";
+      } else {
+        chHint.textContent = `仅响应 ${selected.map((cb) => "#" + cb.value).join(", ")}`;
+      }
+    };
+    if (allChk) {
+      allChk.onchange = () => {
+        if (allChk.checked) {
+          getChannelInputs().forEach((cb) => {
+            cb.checked = false;
+          });
+        }
+        refreshChannelHint();
+      };
+    }
+    getChannelInputs().forEach((cb) => {
+      cb.onchange = () => {
+        const anyChecked = getChannelInputs().some((item) => item.checked);
+        if (cb.checked && allChk) {
+          allChk.checked = false;
+        } else if (!anyChecked && allChk) {
+          allChk.checked = true;
+        }
+        refreshChannelHint();
+      };
+    });
+    if (saveChannelsBtn) {
+      saveChannelsBtn.onclick = async () => {
+        const nextChannels =
+          allChk && allChk.checked
+            ? []
+            : getChannelInputs()
+                .filter((cb) => cb.checked)
+                .map((cb) => cb.value);
+        saveChannelsBtn.disabled = true;
+        try {
+          const data = await apiJson(
+            `/api/agents/${encodeURIComponent(agent.agent_id)}`,
+            {
+              method: "PATCH",
+              body: JSON.stringify({ channels: nextChannels }),
+            }
+          );
+          if (data && data.agent) {
+            const idx = state.agents.findIndex((a) => a.agent_id === agent.agent_id);
+            if (idx >= 0) state.agents[idx] = data.agent;
+            renderAgents();
+          }
+          const scopeLabel = nextChannels.length
+            ? nextChannels.map((c) => "#" + c).join(", ")
+            : "全部频道";
+          showToast(`已更新 @${agent.agent_id} 的监听频道：${scopeLabel}`);
+          await fetchStateOnce(false);
+          if (state.inspectorAgentId === agent.agent_id) {
+            openAgentInspector(agent.agent_id);
+          }
+        } catch (err) {
+          showToast(`更新失败：${err.message || err}`, true);
+        } finally {
+          saveChannelsBtn.disabled = false;
+        }
+      };
+    }
 
     const mentionBtn = el("inspector-mention-btn");
     if (mentionBtn) {

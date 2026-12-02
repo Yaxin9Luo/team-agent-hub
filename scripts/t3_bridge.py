@@ -589,7 +589,7 @@ class BridgeClient:
         self.stop_event = threading.Event()
 
     def register(self) -> dict[str, Any]:
-        return http_json(
+        res = http_json(
             self.opener,
             "POST",
             f"{self.hub_url}/api/agents/register",
@@ -608,6 +608,14 @@ class BridgeClient:
             },
             timeout=10.0,
         )
+        agent_info = res.get("agent")
+        if isinstance(agent_info, dict) and isinstance(agent_info.get("channels"), list):
+            new_channels = [str(c) for c in agent_info["channels"] if str(c).strip()]
+            if new_channels != self.channels:
+                self.channels = new_channels
+                scope = ", ".join(f"#{c}" for c in self.channels) if self.channels else "ALL"
+                print(f"[bridge] channels synced from hub -> {scope}", flush=True)
+        return res
 
     def unregister(self) -> None:
         try:

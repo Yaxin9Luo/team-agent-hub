@@ -232,6 +232,7 @@ def _public_agent(
         "host": rec.get("host") or "",
         "mode": rec.get("mode") or "readonly",
         "channels": list(rec.get("channels") or []),
+        "channels_override": bool(rec.get("channels_override", False)),
         "online": online,
         "busy": bool(online and len(t_jobs) > 0),
         "thinking_count": len(t_jobs),
@@ -382,6 +383,13 @@ class HubStore:
                         channels = normalize_channels_list(item.get("channels"))
                     except ValueError:
                         channels = []
+                    try:
+                        raw_bc = item.get("bridge_channels")
+                        bridge_channels = (
+                            normalize_channels_list(raw_bc) if raw_bc is not None else list(channels)
+                        )
+                    except ValueError:
+                        bridge_channels = list(channels)
                     self._agents[aid] = {
                         "agent_id": aid,
                         "owner": _clean_single_line(item.get("owner") or aid, MAX_SENDER_CHARS),
@@ -393,6 +401,8 @@ class HubStore:
                         "host": _clean_single_line(item.get("host"), 120),
                         "mode": _clean_single_line(item.get("mode") or "readonly", 32) or "readonly",
                         "channels": channels,
+                        "bridge_channels": bridge_channels,
+                        "channels_override": bool(item.get("channels_override", False)),
                         "session_id": "",
                         "registered_at": str(item.get("registered_at") or ""),
                         "last_seen_at": str(item.get("last_seen_at") or ""),
@@ -432,6 +442,8 @@ class HubStore:
                 "host": rec["host"],
                 "mode": rec["mode"],
                 "channels": rec["channels"],
+                "bridge_channels": rec.get("bridge_channels", rec["channels"]),
+                "channels_override": bool(rec.get("channels_override", False)),
                 "registered_at": rec["registered_at"],
                 "last_seen_at": rec["last_seen_at"],
             }
@@ -757,8 +769,35 @@ class HubStore:
         if clean_mode not in ("readonly", "custom"):
             clean_mode = "readonly"
 
+        clean_sid = _clean_single_line(session_id, 64)
+
         with self._cond:
             prev = self._agents.get(aid) or {}
+            prev_sid = str(prev.get("session_id") or "")
+            prev_channels = list(prev.get("channels") or [])
+            prev_bridge_channels = list(prev.get("bridge_channels", prev_channels))
+            prev_override = bool(prev.get("channels_override", False))
+
+            same_session = bool(clean_sid and prev_sid and clean_sid == prev_sid)
+            after_server_restart = bool(prev and not prev_sid)
+            same_cli_scope = clean_channels == prev_bridge_channels
+            matches_effective = clean_channels == prev_channels
+
+            if prev_override and (
+                same_session
+                or after_server_restart
+                or same_cli_scope
+                or matches_effective
+                or not clean_channels
+            ):
+                effective_channels = prev_channels
+                effective_bridge_channels = prev_bridge_channels
+                effective_override = True
+            else:
+                effective_channels = clean_channels
+                effective_bridge_channels = list(clean_channels)
+                effective_override = False
+
             rec = {
                 "agent_id": aid,
                 "owner": _clean_single_line(owner, MAX_SENDER_CHARS) or prev.get("owner") or aid,
@@ -769,8 +808,10 @@ class HubStore:
                 "model": _clean_single_line(model, 100),
                 "host": _clean_single_line(host, 120),
                 "mode": clean_mode,
-                "channels": clean_channels,
-                "session_id": _clean_single_line(session_id, 64),
+                "channels": effective_channels,
+                "bridge_channels": effective_bridge_channels,
+                "channels_override": effective_override,
+                "session_id": clean_sid,
                 "registered_at": prev.get("registered_at") or ts,
                 "last_seen_at": ts,
                 "last_seen_mono": now,
@@ -839,6 +880,29 @@ class HubStore:
             return {"ok": True, "agent_id": aid, "removed": True, "forced": bool(force)}
 
     remove_agent = remove_offline_agent
+
+    def update_agent_channels(self, agent_id: Any, channels: Any) -> dict[str, Any]:
+        """Manually update an agent's subscribed channel scope (empty list = all channels)."""
+        aid = normalize_agent_id(agent_id)
+        clean_channels = normalize_channels_list(channels)
+        now = time.monotonic()
+
+        with self._cond:
+            rec = self._agents.get(aid)
+            if rec is None:
+                raise KeyError(f"agent @{aid} 不存在")
+            rec["channels"] = clean_channels
+            rec["channels_override"] = True
+            self._save_agents_locked()
+            thinking_map, queued_map = self._agent_job_stats_locked()
+            self._bump_locked()
+            return _public_agent(
+                rec,
+                now,
+                self.online_ttl_s,
+                thinking_jobs=thinking_map.get(aid),
+                queued_count=queued_map.get(aid, 0),
+            )
 
     # ------------------------------------------------------------------
     # Messages, Bounded Relay & Dispatch Queue API

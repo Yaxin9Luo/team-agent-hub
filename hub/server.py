@@ -436,6 +436,17 @@ def create_server(
                     self._send_json(200, res)
                     return
 
+                if path.startswith("/api/agents/") and path.endswith("/channels"):
+                    aid_raw = unquote(path[len("/api/agents/") : -len("/channels")])
+                    if not aid_raw or "/" in aid_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    if "channels" not in body:
+                        raise ApiError(400, "request body must include 'channels'")
+                    agent = store.update_agent_channels(aid_raw, body.get("channels"))
+                    self._send_json(200, {"ok": True, "agent": agent})
+                    return
+
                 if path == "/api/agents/reply":
                     res = store.submit_agent_reply(
                         job_id=body.get("job_id"),
@@ -470,6 +481,16 @@ def create_server(
                         topic=body.get("topic"),
                     )
                     self._send_json(200, {"ok": True, "channel": ch})
+                    return
+                if path.startswith("/api/agents/"):
+                    aid_raw = unquote(path[len("/api/agents/") :])
+                    if not aid_raw or "/" in aid_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    if "channels" not in body:
+                        raise ApiError(400, "request body must include 'channels'")
+                    agent = store.update_agent_channels(aid_raw, body.get("channels"))
+                    self._send_json(200, {"ok": True, "agent": agent})
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
             except Exception as exc:

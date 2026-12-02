@@ -289,6 +289,76 @@ class HubStoreTests(unittest.TestCase):
             reloaded.remove_offline_agent("live-agent", force=True)
             self.assertEqual(reloaded.snapshot()["agents"], [])
 
+    def test_update_agent_channels_persists_across_heartbeat_and_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = hub_store.HubStore(Path(td))
+            st.create_channel("infra", topic="Infra")
+            st.register_agent(
+                "coder",
+                owner="Yaxin",
+                thread_id="t-coder",
+                channels=["general"],
+                session_id="sess-1",
+            )
+
+            with self.assertRaises(KeyError):
+                st.update_agent_channels("missing", ["general"])
+
+            updated = st.update_agent_channels("coder", ["infra"])
+            self.assertEqual(updated["channels"], ["infra"])
+            self.assertTrue(updated["channels_override"])
+
+            # Routine 10s heartbeat sending original CLI channels=["general"] must NOT clobber override.
+            hb = st.register_agent(
+                "coder",
+                owner="Yaxin",
+                thread_id="t-coder",
+                channels=["general"],
+                session_id="sess-1",
+            )
+            self.assertEqual(hb["channels"], ["infra"])
+            self.assertTrue(hb["channels_override"])
+
+            m_gen = st.post_human_message(channel_id="general", sender="u", text="@coder general ping")
+            self.assertEqual(len(m_gen["jobs"]), 1)
+            self.assertEqual(m_gen["jobs"][0]["status"], "unsubscribed")
+            m_inf = st.post_human_message(channel_id="infra", sender="u", text="@coder infra ping")
+            self.assertEqual(len(m_inf["jobs"]), 1)
+            self.assertEqual(m_inf["jobs"][0]["status"], "queued")
+
+            # Server restart reloads persisted override and preserves it across reconnect heartbeat.
+            reloaded = hub_store.HubStore(Path(td))
+            ag_reload = next(a for a in reloaded.snapshot()["agents"] if a["agent_id"] == "coder")
+            self.assertEqual(ag_reload["channels"], ["infra"])
+            self.assertTrue(ag_reload["channels_override"])
+
+            hb2 = reloaded.register_agent(
+                "coder",
+                owner="Yaxin",
+                thread_id="t-coder",
+                channels=["general"],
+                session_id="sess-2",
+            )
+            self.assertEqual(hb2["channels"], ["infra"])
+
+            # Reset to all channels via empty list [].
+            all_res = reloaded.update_agent_channels("coder", [])
+            self.assertEqual(all_res["channels"], [])
+            self.assertTrue(all_res["channels_override"])
+            m_gen2 = reloaded.post_human_message(channel_id="general", sender="u", text="@coder back to all")
+            self.assertEqual(len(m_gen2["jobs"]), 1)
+
+            # Explicit new bridge session with a brand-new CLI --channels clears override.
+            hb3 = reloaded.register_agent(
+                "coder",
+                owner="Yaxin",
+                thread_id="t-coder",
+                channels=["infra"],
+                session_id="sess-3",
+            )
+            self.assertEqual(hb3["channels"], ["infra"])
+            self.assertFalse(hb3["channels_override"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

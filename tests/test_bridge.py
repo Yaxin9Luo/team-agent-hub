@@ -323,6 +323,45 @@ class BridgeTests(unittest.TestCase):
                 srv.server_close()
                 st_thread.join(timeout=3.0)
 
+    def test_register_syncs_server_channel_override(self) -> None:
+        bridge = _load_bridge()
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            srv = hub_server.create_server(host="127.0.0.1", port=0, data_dir=tdp / "data")
+            st_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            st_thread.start()
+            try:
+                hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = bridge.make_opener(hub_url)
+                bridge.http_json(opener, "POST", f"{hub_url}/api/channels", {"name": "infra", "topic": "Infra"})
+
+                client = bridge.BridgeClient(
+                    hub_url=hub_url,
+                    agent_id="sync-agent",
+                    owner="Yaxin",
+                    thread_id="tid-sync",
+                    thread_title="Sync Test",
+                    channels=["general"],
+                    t3_bin="t3",
+                )
+                reg1 = client.register()
+                self.assertEqual(reg1["agent"]["channels"], ["general"])
+                self.assertEqual(client.channels, ["general"])
+
+                bridge.http_json(opener, "PATCH", f"{hub_url}/api/agents/sync-agent", {"channels": ["infra"]})
+                reg2 = client.register()
+                self.assertEqual(reg2["agent"]["channels"], ["infra"])
+                self.assertEqual(client.channels, ["infra"])
+
+                bridge.http_json(opener, "PATCH", f"{hub_url}/api/agents/sync-agent", {"channels": []})
+                reg3 = client.register()
+                self.assertEqual(reg3["agent"]["channels"], [])
+                self.assertEqual(client.channels, [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                st_thread.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

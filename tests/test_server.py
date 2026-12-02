@@ -292,6 +292,73 @@ class HubServerTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 404)
 
+    def test_agent_channel_update_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with _run_server(Path(td) / "data") as srv:
+                srv.request("POST", "/api/channels", {"name": "adb", "topic": "BrushArt"})
+                srv.request(
+                    "POST",
+                    "/api/agents/register",
+                    {
+                        "agent_id": "yaxin-hub",
+                        "owner": "Yaxin",
+                        "thread_id": "tid-hub",
+                        "channels": ["general"],
+                        "session_id": "sess-1",
+                    },
+                )
+
+                st, _, _ = srv.request("PATCH", "/api/agents/missing", {"channels": ["general"]})
+                self.assertEqual(st, 404)
+
+                st, _, _ = srv.request("PATCH", "/api/agents/yaxin-hub", {})
+                self.assertEqual(st, 400)
+
+                st, res, _ = srv.request("PATCH", "/api/agents/yaxin-hub", {"channels": ["adb"]})
+                self.assertEqual(st, 200, res)
+                self.assertEqual(res["agent"]["channels"], ["adb"])
+                self.assertTrue(res["agent"]["channels_override"])
+
+                # Heartbeat with original CLI channels must keep ["adb"].
+                st, hb, _ = srv.request(
+                    "POST",
+                    "/api/agents/register",
+                    {
+                        "agent_id": "yaxin-hub",
+                        "owner": "Yaxin",
+                        "thread_id": "tid-hub",
+                        "channels": ["general"],
+                        "session_id": "sess-1",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(hb["agent"]["channels"], ["adb"])
+
+                _, m1, _ = srv.request(
+                    "POST",
+                    "/api/messages/send",
+                    {"channel_id": "general", "sender": "u", "text": "@yaxin-hub ping"},
+                )
+                self.assertEqual(len(m1["jobs"]), 1)
+                self.assertEqual(m1["jobs"][0]["status"], "unsubscribed")
+
+                _, m2, _ = srv.request(
+                    "POST",
+                    "/api/messages/send",
+                    {"channel_id": "adb", "sender": "u", "text": "@yaxin-hub ping"},
+                )
+                self.assertEqual(len(m2["jobs"]), 1)
+                self.assertEqual(m2["jobs"][0]["status"], "queued")
+
+                # POST /api/agents/<id>/channels alias -> reset to all channels []
+                st, res_post, _ = srv.request(
+                    "POST",
+                    "/api/agents/yaxin-hub/channels",
+                    {"channels": []},
+                )
+                self.assertEqual(st, 200, res_post)
+                self.assertEqual(res_post["agent"]["channels"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

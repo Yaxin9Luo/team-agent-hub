@@ -336,6 +336,36 @@ const until = async (desc, pred) => {
   await getEl("agent-list").dispatchEvent({ type: "click", target: fakeDelAgent });
   await until("xiaofu removed from sidebar", () => !getEl("agent-list").innerHTML.includes("@xiaofu"));
 
+  // Inspect @yaxin-adb and manually update listened channels from ALL -> [#adb] -> ALL
+  const fakeInspect = makeEl("inspect-yaxin");
+  fakeInspect.setAttribute("data-inspect-agent", "yaxin-adb");
+  fakeInspect.closest = (sel) => (sel === "[data-inspect-agent]" ? fakeInspect : null);
+  await getEl("agent-list").dispatchEvent({ type: "click", target: fakeInspect });
+  await until("inspector modal populated", () => getEl("inspector-title").textContent.includes("@yaxin-adb"));
+  assert.strictEqual(getEl("inspector-all-channels").checked, true);
+  assert.strictEqual(getEl("inspector-ch-adb").checked, false);
+
+  getEl("inspector-ch-adb").checked = true;
+  getEl("inspector-ch-adb").onchange();
+  assert.strictEqual(getEl("inspector-all-channels").checked, false);
+  assert(getEl("inspector-ch-hint").textContent.includes("#adb"));
+
+  await getEl("inspector-save-channels-btn").onclick();
+  await until("yaxin-adb updated to #adb", () => {
+    const ag = (hub.getState().agents || []).find((a) => a.agent_id === "yaxin-adb");
+    return Boolean(ag && Array.isArray(ag.channels) && ag.channels.length === 1 && ag.channels[0] === "adb");
+  });
+  assert(getEl("agent-list").innerHTML.includes("#adb"));
+
+  getEl("inspector-all-channels").checked = true;
+  getEl("inspector-all-channels").onchange();
+  assert.strictEqual(getEl("inspector-ch-adb").checked, false);
+  await getEl("inspector-save-channels-btn").onclick();
+  await until("yaxin-adb restored to all channels", () => {
+    const ag = (hub.getState().agents || []).find((a) => a.agent_id === "yaxin-adb");
+    return Boolean(ag && Array.isArray(ag.channels) && ag.channels.length === 0);
+  });
+
   // Search drawer flow
   getEl("open-search-btn").onclick();
   getEl("search-input").value = "探针验证";
