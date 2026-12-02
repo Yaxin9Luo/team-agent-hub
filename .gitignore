@@ -1,0 +1,18 @@
+# Runtime state & logs
+data/
+runs/
+*.log
+*.pid
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# OS & local env
+.DS_Store
+.env
+*.swp
