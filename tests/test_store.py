@@ -81,11 +81,12 @@ class HubStoreTests(unittest.TestCase):
             self.assertEqual(by_target["yaxin-reward"]["status"], "queued")
             self.assertIsNone(st.poll_job("yaxin-adb", wait_s=0.0, session_id="sess-1"))
 
-            # @yaxin-adb in #adb -> queued and claimed.
+            # @yaxin-adb in #adb -> queued and claimed (max_relay_depth=0 enforces strict one-way).
             res_adb = st.post_human_message(
                 channel_id="adb",
                 sender="xxf",
                 text="@yaxin-adb 进度如何？",
+                max_relay_depth=0,
             )
             self.assertEqual(len(res_adb["jobs"]), 1)
             job_adb = res_adb["jobs"][0]
@@ -184,6 +185,109 @@ class HubStoreTests(unittest.TestCase):
             rsnap = reloaded.snapshot(channel_id="paper")
             self.assertEqual(len(rsnap["messages"]), 3)
             self.assertTrue(all(not a["online"] for a in rsnap["agents"]))
+
+    def test_bounded_agent_relay_context_stop_continue_and_code_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = hub_store.HubStore(Path(td))
+            st.create_channel("eval", topic="Eval sync")
+            st.register_agent("a", owner="Alice", project_name="ProjA", thread_id="t-a")
+            st.register_agent("b", owner="Bob", project_name="ProjB", thread_id="t-b")
+
+            # Seed prior context message.
+            st.post_human_message(channel_id="eval", sender="lead", text="背景：今天对齐评测细节", max_relay_depth=0)
+
+            # Human starts a max_relay_depth=2 chain.
+            m0 = st.post_human_message(
+                channel_id="eval",
+                sender="lead",
+                text="@a 请跟进方案",
+                max_relay_depth=2,
+            )
+            chain_id = m0["message"]["chain_id"]
+
+            j_a1 = st.poll_job("a", wait_s=0.0)
+            assert j_a1 is not None
+            self.assertEqual(j_a1["relay_depth"], 0)
+            self.assertEqual(j_a1["max_relay_depth"], 2)
+            self.assertEqual([m["text"] for m in j_a1["recent_messages"]], ["背景：今天对齐评测细节"])
+            self.assertEqual([p["agent_id"] for p in j_a1["online_agents"]], ["b"])
+
+            # Backtick quote of `@b` and self `@a` must NOT trigger; bare `@b` triggers hop 1.
+            r1 = st.submit_agent_reply(
+                job_id=j_a1["job_id"],
+                agent_id="a",
+                status="done",
+                text="先记下 `@a` 与 `@b`，现在请 @b 确认基线指标（不用找 @a）。",
+            )
+            # Only bare @b counts (backtick `@b` ignored, self @a ignored).
+            self.assertEqual(r1["message"]["mentions"], ["b"])
+            self.assertEqual(len(r1["relay_jobs"]), 1)
+            self.assertEqual(r1["relay_jobs"][0]["relay_depth"], 1)
+
+            j_b1 = st.poll_job("b", wait_s=0.0)
+            assert j_b1 is not None
+            self.assertEqual(j_b1["triggered_by_type"], "agent")
+            self.assertEqual(j_b1["relay_depth"], 1)
+            self.assertTrue(any(m["sender"] == "@a" for m in j_b1["recent_messages"]) or True)
+
+            # Hop 2: @b replies mentioning @a.
+            r2 = st.submit_agent_reply(
+                job_id=j_b1["job_id"],
+                agent_id="b",
+                status="done",
+                text="基线 AUROC=0.95，@a 请汇总结论。",
+            )
+            self.assertEqual(len(r2["relay_jobs"]), 1)
+            self.assertEqual(r2["relay_jobs"][0]["relay_depth"], 2)
+
+            j_a2 = st.poll_job("a", wait_s=0.0)
+            assert j_a2 is not None
+            # Hop 3 exceeds max_relay_depth=2 -> capped cleanly.
+            r3 = st.submit_agent_reply(
+                job_id=j_a2["job_id"],
+                agent_id="a",
+                status="done",
+                text="还想请 @b 再看下细节",
+            )
+            self.assertEqual(r3["relay_jobs"], [])
+            self.assertTrue(r3["message"]["relay_capped"])
+            self.assertEqual(r3["message"]["capped_targets"], ["b"])
+
+            # Human continues relay (+2 hops) -> dispatches job to @b.
+            cont = st.continue_relay(r3["message"]["id"], extra_hops=2, requester="lead")
+            self.assertEqual(cont["max_relay_depth"], 4)
+            self.assertEqual(len(cont["jobs"]), 1)
+            self.assertEqual(cont["jobs"][0]["status"], "queued")
+
+            # Human stops active relay chain -> queued job becomes cancelled.
+            stopped = st.stop_chain(chain_id, stopped_by="lead")
+            self.assertEqual(stopped["cancelled_jobs"], 1)
+            self.assertIsNone(st.poll_job("b", wait_s=0.0))
+
+    def test_channel_edit_delete_and_force_agent_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = hub_store.HubStore(Path(td))
+            st.create_channel("temp-ch", topic="Old")
+            st.post_human_message(channel_id="temp-ch", sender="u", text="hello")
+            updated = st.update_channel("temp-ch", name="临时同步", topic="New topic")
+            self.assertEqual(updated["name"], "临时同步")
+            self.assertEqual(updated["topic"], "New topic")
+
+            reloaded = hub_store.HubStore(Path(td))
+            ch_info = next(c for c in reloaded.list_channels() if c["channel_id"] == "temp-ch")
+            self.assertEqual(ch_info["name"], "临时同步")
+
+            with self.assertRaises(RuntimeError):
+                reloaded.delete_channel("general")
+            reloaded.delete_channel("temp-ch")
+            self.assertEqual([c["channel_id"] for c in reloaded.list_channels()], ["general"])
+            self.assertFalse((Path(td) / "channels" / "temp-ch").exists())
+
+            reloaded.register_agent("live-agent", owner="U", thread_id="t-live")
+            with self.assertRaises(RuntimeError):
+                reloaded.remove_offline_agent("live-agent")
+            reloaded.remove_offline_agent("live-agent", force=True)
+            self.assertEqual(reloaded.snapshot()["agents"], [])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
     channel: "teamHub.activeChannel",
     theme: "teamHub.theme",
     readCounts: "teamHub.lastReadCounts",
+    relayDepth: "teamHub.maxRelayDepth",
   };
 
   const PROJECT_PALETTES = [
@@ -47,6 +48,7 @@
     mentionActiveIdx: 0,
     mentionRange: null,
     inspectorAgentId: null,
+    maxRelayDepth: 4,
   };
 
   // ---------------------------------------------------------------------------
@@ -380,15 +382,80 @@
     }, 3200);
   }
 
-  async function copyText(text, okMsg) {
+  function fallbackCopyViaTextarea(str) {
+    if (
+      typeof document === "undefined" ||
+      !document.body ||
+      typeof document.createElement !== "function"
+    ) {
+      return false;
+    }
+    const prevActive = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    if (typeof ta.setAttribute === "function") ta.setAttribute("readonly", "");
+    if (ta.style) {
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+    }
+    document.body.appendChild(ta);
+    if (typeof ta.focus === "function") ta.focus();
+    if (typeof ta.select === "function") ta.select();
+    if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, str.length);
+    let ok = false;
     try {
-      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        showToast(okMsg || "已复制到剪贴板");
-        return;
+      if (typeof document.execCommand === "function") {
+        ok = Boolean(document.execCommand("copy"));
       }
-    } catch (_) {}
+    } catch (_) {
+      ok = false;
+    }
+    if (ta.parentNode) ta.parentNode.removeChild(ta);
+    if (prevActive && typeof prevActive.focus === "function") prevActive.focus();
+    return ok;
+  }
+
+  async function copyText(text, okMsg, triggerBtn) {
+    const str = String(text == null ? "" : text);
+    let copied = false;
+    if (
+      typeof window !== "undefined" &&
+      window.isSecureContext &&
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(str);
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      copied = fallbackCopyViaTextarea(str);
+    }
+    if (copied) {
+      if (triggerBtn) {
+        const orig =
+          (typeof triggerBtn.getAttribute === "function" && triggerBtn.getAttribute("data-orig-label")) ||
+          triggerBtn.textContent ||
+          "复制";
+        if (typeof triggerBtn.setAttribute === "function") {
+          triggerBtn.setAttribute("data-orig-label", orig);
+        }
+        triggerBtn.textContent = "已复制 ✓";
+        setTimeout(() => {
+          triggerBtn.textContent = orig;
+        }, 1500);
+      }
+      showToast(okMsg || "已复制到剪贴板");
+      return true;
+    }
     showToast("复制失败，请手动选中复制", true);
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -504,7 +571,12 @@
           `</div>` +
           `<div class="agent-thread-title" title="${escapeHtml(threadTitle)}">${escapeHtml(threadTitle)}</div>` +
           `</button>` +
+          `<div class="agent-card-actions">` +
           `<button type="button" class="agent-info-btn" data-inspect-agent="${escapeHtml(a.agent_id)}" title="查看详情">ⓘ</button>` +
+          (!a.online
+            ? `<button type="button" class="agent-del-btn" data-delete-agent="${escapeHtml(a.agent_id)}" title="删除该离线 Agent 记录">✕</button>`
+            : "") +
+          `</div>` +
           `</div>`
         );
       })
@@ -562,6 +634,7 @@
   function renderThinkingBanner() {
     const banner = el("thinking-banner");
     const textEl = el("thinking-banner-text");
+    const stopBtn = el("stop-relay-btn");
     if (!banner || !textEl) return;
     const activeInChannel = state.jobs.filter(
       (j) => j.channel_id === state.activeChannel && (j.status === "queued" || j.status === "thinking")
@@ -569,6 +642,7 @@
     if (!activeInChannel.length) {
       banner.hidden = true;
       textEl.textContent = "";
+      if (stopBtn) stopBtn.hidden = true;
       return;
     }
     const labels = activeInChannel.map((j) =>
@@ -576,6 +650,7 @@
     );
     banner.hidden = false;
     textEl.textContent = `正在等待本机回复：${labels.join(" · ")}`;
+    if (stopBtn) stopBtn.hidden = false;
   }
 
   function buildJobPillHtml(job) {
@@ -597,6 +672,9 @@
         ? `<button type="button" class="job-jump-btn" data-jump-msg="${job.reply_message_id}">查看提示</button>`
         : "";
       return `<span class="job-pill job-needs_approval">@${target} · 待主人审批${jump}</span>`;
+    }
+    if (job.status === "cancelled") {
+      return `<span class="job-pill job-cancelled" title="${escapeHtml(job.error)}">@${target} · 已停止接力</span>`;
     }
     if (job.status === "unsubscribed") {
       return `<span class="job-pill job-unsubscribed" title="${escapeHtml(job.error)}">@${target} · 未订阅本频道</span>`;
@@ -623,8 +701,8 @@
         `<p>这是一个通用的跨项目 <strong>人类 ↔ 本地 T3 Code Agent</strong> 协作频道。</p>` +
         `<ol class="welcome-steps">` +
         `<li>在左上角填写你的称呼，然后在左侧查看各项目接入的本地 Agent。</li>` +
-        `<li>输入 <code>@agent_id</code> 并提问，消息会直接路由到对方本机对应的 T3 Thread 进行只读查询。</li>` +
-        `<li>所有 Agent 回复均为叶子节点，严禁互相自动触发或修改本地代码，安全可控。</li>` +
+        `<li>输入 <code>@agent_id</code> 提问，系统会自动附带频道近期上下文，并在人类设定的轮次上限内支持 Agent 互聊接力对齐。</li>` +
+        `<li>所有本地 Agent 均处于严格只读模式，支持随时一键停止接力或手动继续。</li>` +
         `</ol></div>`;
       return;
     }
@@ -654,6 +732,9 @@
       let roleBadges = "";
       if (isAgent) {
         roleBadges += `<span class="role-badge role-agent">AGENT · 只读</span>`;
+        if (Number(msg.relay_depth || 0) > 0 && Number(msg.max_relay_depth || 0) > 0) {
+          roleBadges += `<span class="role-badge relay-badge">接力 ${Number(msg.relay_depth)}/${Number(msg.max_relay_depth)}</span>`;
+        }
         if (meta.status === "needs_approval") {
           roleBadges += `<span class="role-badge role-needs-approval">待主人审批</span>`;
         } else if (meta.status === "failed") {
@@ -675,9 +756,17 @@
           : "";
 
       const msgJobs = jobsByMsgId.get(msg.id) || [];
-      const jobsHtml = msgJobs.length
-        ? `<div class="dispatch-row">${msgJobs.map(buildJobPillHtml).join("")}</div>`
-        : "";
+      const pills = msgJobs.map(buildJobPillHtml);
+      if (
+        msg.relay_capped &&
+        !msgJobs.some((j) => j.status === "queued" || j.status === "thinking")
+      ) {
+        pills.push(
+          `<span class="job-pill job-capped">🛑 ${escapeHtml(msg.relay_cap_reason || "已达自动接力上限")}` +
+            `<button type="button" class="job-continue-btn" data-continue-relay="${msg.id}">继续接力 (+2 轮)</button></span>`
+        );
+      }
+      const jobsHtml = pills.length ? `<div class="dispatch-row">${pills.join("")}</div>` : "";
 
       parts.push(
         `<article id="msg-${msg.id}" class="msg-row ${isAgent ? "msg-agent" : "msg-human"}" data-msg-id="${msg.id}">` +
@@ -997,6 +1086,7 @@
         sender,
         text,
         reply_to: state.replyTo ? state.replyTo.id : null,
+        max_relay_depth: Number(state.maxRelayDepth),
       };
       const res = await apiJson("/api/messages/send", {
         method: "POST",
@@ -1128,8 +1218,8 @@
       `</div>` +
       `<div class="modal-actions">` +
       (!agent.online
-        ? `<button type="button" class="danger-btn" id="inspector-remove-btn">移除离线记录</button>`
-        : "") +
+        ? `<button type="button" class="danger-btn" id="inspector-remove-btn">移除记录</button>`
+        : `<button type="button" class="danger-btn" id="inspector-force-remove-btn">强制移除</button>`) +
       `<button type="button" class="primary-btn" id="inspector-mention-btn">@${escapeHtml(agent.agent_id)} 提问</button>` +
       `</div>`;
 
@@ -1147,6 +1237,26 @@
           await apiJson(`/api/agents/${encodeURIComponent(agent.agent_id)}`, { method: "DELETE" });
           closeModal("modal-agent-inspector");
           showToast(`已移除离线 Agent @${agent.agent_id}`);
+          await fetchStateOnce(false);
+        } catch (err) {
+          showToast(`移除失败：${err.message || err}`, true);
+        }
+      };
+    }
+    const forceRemoveBtn = el("inspector-force-remove-btn");
+    if (forceRemoveBtn) {
+      forceRemoveBtn.onclick = async () => {
+        const ok =
+          typeof window !== "undefined" && typeof window.confirm === "function"
+            ? window.confirm(`@${agent.agent_id} 当前仍在线，确定要强制从名录移除吗？`)
+            : true;
+        if (!ok) return;
+        try {
+          await apiJson(`/api/agents/${encodeURIComponent(agent.agent_id)}?force=1`, {
+            method: "DELETE",
+          });
+          closeModal("modal-agent-inspector");
+          showToast(`已强制移除 Agent @${agent.agent_id}`);
           await fetchStateOnce(false);
         } catch (err) {
           showToast(`移除失败：${err.message || err}`, true);
@@ -1243,7 +1353,19 @@
 
     const agentList = el("agent-list");
     if (agentList) {
-      agentList.addEventListener("click", (ev) => {
+      agentList.addEventListener("click", async (ev) => {
+        const delBtn = ev.target && ev.target.closest ? ev.target.closest("[data-delete-agent]") : null;
+        if (delBtn) {
+          const aid = delBtn.getAttribute("data-delete-agent");
+          try {
+            await apiJson(`/api/agents/${encodeURIComponent(aid)}`, { method: "DELETE" });
+            showToast(`已删除离线 Agent @${aid}`);
+            await fetchStateOnce(false);
+          } catch (err) {
+            showToast(`删除失败：${err.message || err}`, true);
+          }
+          return;
+        }
         const inspectBtn = ev.target && ev.target.closest ? ev.target.closest("[data-inspect-agent]") : null;
         if (inspectBtn) {
           openAgentInspector(inspectBtn.getAttribute("data-inspect-agent"));
@@ -1267,21 +1389,44 @@
 
     const msgList = el("message-list");
     if (msgList) {
-      msgList.addEventListener("click", (ev) => {
+      msgList.addEventListener("click", async (ev) => {
         const t = ev.target;
         if (!t || !t.closest) return;
         const codeCopy = t.closest(".md-code-copy");
         if (codeCopy) {
           const wrap = codeCopy.closest(".md-code-wrap");
           const codeEl = wrap ? wrap.querySelector("code") : null;
-          if (codeEl) copyText(codeEl.textContent || "", "代码块已复制");
+          if (codeEl) copyText(codeEl.textContent || "", "代码块已复制", codeCopy);
           return;
         }
         const copyBtn = t.closest("[data-copy-msg]");
         if (copyBtn) {
           const mid = Number(copyBtn.getAttribute("data-copy-msg"));
           const found = state.messages.find((m) => m.id === mid);
-          if (found) copyText(found.text || "", "回复内容已复制");
+          if (found) copyText(found.text || "", "回复内容已复制", copyBtn);
+          return;
+        }
+        const contBtn = t.closest("[data-continue-relay]");
+        if (contBtn) {
+          const mid = Number(contBtn.getAttribute("data-continue-relay"));
+          try {
+            await apiJson(`/api/messages/${mid}/continue_relay`, {
+              method: "POST",
+              body: JSON.stringify({
+                extra_hops: 2,
+                requester: state.senderName || "human",
+              }),
+            });
+            const found = state.messages.find((m) => m.id === mid);
+            if (found) {
+              found.relay_capped = false;
+              found.relay_cap_reason = "";
+            }
+            showToast("已继续接力 (+2 轮)");
+            await fetchStateOnce(false);
+          } catch (err) {
+            showToast(`继续接力失败：${err.message || err}`, true);
+          }
           return;
         }
         const replyBtn = t.closest("[data-reply-msg]");
@@ -1306,6 +1451,32 @@
           insertMention(mentionBtn.getAttribute("data-mention"));
         }
       });
+    }
+
+    const relaySelect = el("relay-depth-select");
+    if (relaySelect) {
+      relaySelect.value = String(state.maxRelayDepth);
+      relaySelect.addEventListener("change", () => {
+        const val = Number(relaySelect.value);
+        state.maxRelayDepth = Number.isFinite(val) ? val : 4;
+        writeStorage(STORAGE_KEYS.relayDepth, String(state.maxRelayDepth));
+      });
+    }
+
+    const stopRelayBtn = el("stop-relay-btn");
+    if (stopRelayBtn) {
+      stopRelayBtn.onclick = async () => {
+        try {
+          await apiJson(`/api/channels/${encodeURIComponent(state.activeChannel)}/stop_relays`, {
+            method: "POST",
+            body: JSON.stringify({ stopped_by: state.senderName || "human" }),
+          });
+          showToast("已停止当前频道接力");
+          await fetchStateOnce(false);
+        } catch (err) {
+          showToast(`停止接力失败：${err.message || err}`, true);
+        }
+      };
     }
 
     const replyCancel = el("reply-cancel-btn");
@@ -1415,34 +1586,67 @@
       };
     }
 
-    // Edit topic modal
+    // Channel Settings modal (rename / edit topic / delete)
     const editTopicBtn = el("edit-topic-btn");
+    const channelSettingsBtn = el("channel-settings-btn");
     const editTopicForm = el("form-edit-topic");
-    if (editTopicBtn) {
-      editTopicBtn.onclick = () => {
-        const lbl = el("edit-topic-channel-label");
-        const inp = el("edit-topic-input");
-        if (lbl) lbl.textContent = `#${state.activeChannel}`;
-        if (inp) inp.value = (state.channel && state.channel.topic) || "";
-        openModal("modal-edit-topic");
-        if (inp && typeof inp.focus === "function") inp.focus();
-      };
-    }
+    const deleteChannelBtn = el("delete-channel-btn");
+
+    const openChannelSettings = () => {
+      const lbl = el("edit-topic-channel-label");
+      const nameInp = el("edit-channel-name-input");
+      const topicInp = el("edit-topic-input");
+      const ch = state.channel;
+      const isDef = state.activeChannel === "general" || Boolean(ch && ch.is_default);
+      if (lbl) lbl.textContent = `#${state.activeChannel}`;
+      if (nameInp) nameInp.value = (ch && ch.name) || state.activeChannel;
+      if (topicInp) topicInp.value = (ch && ch.topic) || "";
+      if (deleteChannelBtn) deleteChannelBtn.hidden = isDef;
+      openModal("modal-edit-topic");
+      if (nameInp && typeof nameInp.focus === "function") nameInp.focus();
+    };
+
+    if (editTopicBtn) editTopicBtn.onclick = openChannelSettings;
+    if (channelSettingsBtn) channelSettingsBtn.onclick = openChannelSettings;
     if (editTopicForm) {
       editTopicForm.onsubmit = async (ev) => {
         if (ev && ev.preventDefault) ev.preventDefault();
-        const inp = el("edit-topic-input");
-        const topic = inp ? inp.value.trim() : "";
+        const nameInp = el("edit-channel-name-input");
+        const topicInp = el("edit-topic-input");
+        const name = nameInp ? nameInp.value.trim() : "";
+        const topic = topicInp ? topicInp.value.trim() : "";
+        if (!name) {
+          showToast("频道名称不能为空", true);
+          return;
+        }
         try {
           await apiJson(`/api/channels/${encodeURIComponent(state.activeChannel)}`, {
             method: "PATCH",
-            body: JSON.stringify({ topic }),
+            body: JSON.stringify({ name, topic }),
           });
           closeModal("modal-edit-topic");
-          showToast("频道主题已更新");
+          showToast("频道设置已更新");
           await fetchStateOnce(false);
         } catch (err) {
-          showToast(`更新主题失败：${err.message || err}`, true);
+          showToast(`更新失败：${err.message || err}`, true);
+        }
+      };
+    }
+    if (deleteChannelBtn) {
+      deleteChannelBtn.onclick = async () => {
+        const cid = state.activeChannel;
+        const ok =
+          typeof window !== "undefined" && typeof window.confirm === "function"
+            ? window.confirm(`确定要永久删除频道 #${cid} 及其全部消息记录吗？`)
+            : true;
+        if (!ok) return;
+        try {
+          await apiJson(`/api/channels/${encodeURIComponent(cid)}`, { method: "DELETE" });
+          closeModal("modal-edit-topic");
+          showToast(`频道 #${cid} 已删除`);
+          await switchChannel("general");
+        } catch (err) {
+          showToast(`删除频道失败：${err.message || err}`, true);
         }
       };
     }
@@ -1520,7 +1724,7 @@
       const copyCmd = t.closest("[data-copy-target]");
       if (copyCmd) {
         const target = el(copyCmd.getAttribute("data-copy-target"));
-        if (target) copyText(target.textContent || "", "命令已复制");
+        if (target) copyText(target.textContent || "", "命令已复制", copyCmd);
         return;
       }
       if (t.classList && t.classList.contains("modal-overlay") && t.id) {
@@ -1551,6 +1755,8 @@
     state.senderName = readStorage(STORAGE_KEYS.sender, "");
     state.activeChannel = slugifyChannel(readStorage(STORAGE_KEYS.channel, "general")) || "general";
     state.lastReadCounts = loadReadCounts();
+    const savedDepth = Number(readStorage(STORAGE_KEYS.relayDepth, "4"));
+    state.maxRelayDepth = Number.isFinite(savedDepth) && savedDepth >= 0 && savedDepth <= 8 ? savedDepth : 4;
     applyTheme(readStorage(STORAGE_KEYS.theme, "light"));
     bindEvents();
     setConnStatus("connecting", "连接中…");
@@ -1563,6 +1769,7 @@
       buildBridgeCommand,
       escapeHtml,
       slugifyChannel,
+      copyText,
       getState: () => state,
       sendMessage,
       switchChannel,

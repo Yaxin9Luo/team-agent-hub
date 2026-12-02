@@ -187,6 +187,15 @@ def create_server(
                 raise ApiError(400, "request body must be a JSON object")
             return body
 
+        def _optional_json_body(self) -> dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                raise ApiError(400, "invalid Content-Length") from None
+            if length == 0:
+                return {}
+            return self._json_body()
+
         def _handle_error(self, exc: Exception) -> None:
             if isinstance(exc, ApiError):
                 self._send_json(exc.status, exc.payload)
@@ -318,6 +327,49 @@ def create_server(
             try:
                 self._same_origin()
                 self._check_remote_allowed()
+
+                if path.startswith("/api/channels/") and path.endswith("/stop_relays"):
+                    cid_raw = unquote(path[len("/api/channels/") : -len("/stop_relays")])
+                    if "/" in cid_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    body = self._optional_json_body()
+                    res = store.stop_channel_relays(
+                        cid_raw, stopped_by=body.get("stopped_by", "human")
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/chains/") and path.endswith("/stop"):
+                    chain_raw = unquote(path[len("/api/chains/") : -len("/stop")])
+                    if "/" in chain_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    body = self._optional_json_body()
+                    res = store.stop_chain(
+                        chain_raw, stopped_by=body.get("stopped_by", "human")
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/messages/") and path.endswith("/continue_relay"):
+                    mid_raw = unquote(path[len("/api/messages/") : -len("/continue_relay")])
+                    if "/" in mid_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    try:
+                        mid = int(mid_raw)
+                    except ValueError:
+                        raise ApiError(400, f"invalid message_id: {mid_raw!r}") from None
+                    body = self._optional_json_body()
+                    res = store.continue_relay(
+                        mid,
+                        extra_hops=body.get("extra_hops", 2),
+                        requester=body.get("requester", "human"),
+                    )
+                    self._send_json(200, res)
+                    return
+
                 body = self._json_body()
 
                 if path == "/api/channels":
@@ -344,6 +396,9 @@ def create_server(
                         text=body.get("text"),
                         targets=body.get("targets"),
                         reply_to=body.get("reply_to"),
+                        max_relay_depth=body.get(
+                            "max_relay_depth", hub_store.DEFAULT_MAX_RELAY_DEPTH
+                        ),
                     )
                     self._send_json(200, res)
                     return
@@ -374,7 +429,10 @@ def create_server(
                     return
 
                 if path == "/api/agents/remove":
-                    res = store.remove_offline_agent(body.get("agent_id") or body.get("agent"))
+                    res = store.remove_offline_agent(
+                        body.get("agent_id") or body.get("agent"),
+                        force=bool(body.get("force", False)),
+                    )
                     self._send_json(200, res)
                     return
 
@@ -404,7 +462,13 @@ def create_server(
                     if "/" in cid_raw:
                         self._send_json(404, {"ok": False, "error": "not found"})
                         return
-                    ch = store.update_channel_topic(cid_raw, body.get("topic", ""))
+                    if "name" not in body and "topic" not in body:
+                        raise ApiError(400, "request body must include 'name' or 'topic'")
+                    ch = store.update_channel(
+                        cid_raw,
+                        name=body.get("name"),
+                        topic=body.get("topic"),
+                    )
                     self._send_json(200, {"ok": True, "channel": ch})
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
@@ -412,16 +476,27 @@ def create_server(
                 self._handle_error(exc)
 
         def do_DELETE(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             try:
                 self._same_origin()
                 self._check_remote_allowed()
+                if path.startswith("/api/channels/"):
+                    cid_raw = unquote(path[len("/api/channels/") :])
+                    if "/" in cid_raw:
+                        self._send_json(404, {"ok": False, "error": "not found"})
+                        return
+                    res = store.delete_channel(cid_raw)
+                    self._send_json(200, res)
+                    return
                 if path.startswith("/api/agents/"):
                     aid_raw = unquote(path[len("/api/agents/") :])
                     if "/" in aid_raw:
                         self._send_json(404, {"ok": False, "error": "not found"})
                         return
-                    res = store.remove_offline_agent(aid_raw)
+                    qs = parse_qs(query, keep_blank_values=False)
+                    force_raw = ((qs.get("force") or [""])[0] or "").strip().lower()
+                    force = force_raw in ("1", "true", "yes")
+                    res = store.remove_offline_agent(aid_raw, force=force)
                     self._send_json(200, res)
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})

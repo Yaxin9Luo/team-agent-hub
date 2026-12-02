@@ -98,8 +98,9 @@
             <div class="channel-title-row">
               <h1 id="active-channel-title" class="channel-title">#general</h1>
               <span id="channel-stats-pill" class="stats-pill">0 条消息</span>
+              <button id="channel-settings-btn" class="channel-settings-btn" type="button" title="编辑频道名称/主题或删除频道">设置</button>
             </div>
-            <button id="edit-topic-btn" class="topic-btn" type="button" title="点击编辑频道主题">
+            <button id="edit-topic-btn" class="topic-btn" type="button" title="点击编辑频道名称与主题">
               <span id="active-channel-topic">加载中…</span>
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" stroke-linecap="round" stroke-linejoin="round"/>
@@ -129,8 +130,11 @@
 
       <!-- Live thinking indicator -->
       <div id="thinking-banner" class="thinking-banner" hidden>
-        <span class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-        <span id="thinking-banner-text"></span>
+        <div class="thinking-banner-left">
+          <span class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span id="thinking-banner-text"></span>
+        </div>
+        <button id="stop-relay-btn" class="stop-relay-btn" type="button" hidden>⏹ 停止接力</button>
       </div>
 
       <!-- Message Stream -->
@@ -166,7 +170,16 @@
           ></textarea>
           <div class="composer-toolbar">
             <div class="composer-hints">
-              <span class="safety-badge" title="仅人类消息触发派单，Agent 回复严禁接力">单向人类→Agent · 只读安全</span>
+              <span class="safety-badge" title="严禁修改本地文件、执行写命令或 git push">只读安全</span>
+              <label class="relay-control" title="控制 Agent 回复中 @ 其他在线 Agent 时最多自动接力的轮数">
+                <span>Agent 互聊</span>
+                <select id="relay-depth-select">
+                  <option value="0">关闭 (仅人类)</option>
+                  <option value="2">最多 2 轮</option>
+                  <option value="4" selected>最多 4 轮</option>
+                  <option value="6">最多 6 轮</option>
+                </select>
+              </label>
               <span class="hint-text">Enter 发送 · Shift+Enter 换行 · @ 补全</span>
             </div>
             <div class="composer-submit">
@@ -234,21 +247,29 @@
     </div>
   </div>
 
-  <!-- Modal: Edit Channel Topic -->
+  <!-- Modal: Channel Settings (Rename / Edit Topic / Delete) -->
   <div id="modal-edit-topic" class="modal-overlay" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-edit-topic-title">
       <div class="modal-header">
-        <h3 id="modal-edit-topic-title">编辑频道主题</h3>
+        <h3 id="modal-edit-topic-title">频道设置</h3>
         <button class="icon-btn modal-close" data-close-modal="modal-edit-topic" type="button" aria-label="关闭">✕</button>
       </div>
       <form id="form-edit-topic" class="modal-body">
+        <div class="slug-preview">频道标识：<code id="edit-topic-channel-label">#general</code></div>
         <label class="field-label">
-          <span>频道 <code id="edit-topic-channel-label">#general</code> 主题</span>
+          <span>频道显示名称（Title）</span>
+          <input id="edit-channel-name-input" type="text" required maxlength="48" placeholder="例如：brushart-bench 或 笔触评测" />
+        </label>
+        <label class="field-label">
+          <span>频道主题</span>
           <input id="edit-topic-input" type="text" maxlength="240" placeholder="描述本频道聚焦的项目或协作目标" />
         </label>
-        <div class="modal-actions">
-          <button type="button" class="secondary-btn modal-close" data-close-modal="modal-edit-topic">取消</button>
-          <button type="submit" class="primary-btn">保存主题</button>
+        <div class="modal-actions modal-actions-split">
+          <button id="delete-channel-btn" type="button" class="danger-btn" hidden>删除此频道</button>
+          <div class="modal-actions-right">
+            <button type="button" class="secondary-btn modal-close" data-close-modal="modal-edit-topic">取消</button>
+            <button type="submit" class="primary-btn">保存修改</button>
+          </div>
         </div>
       </form>
     </div>
@@ -263,7 +284,7 @@
       </div>
       <div class="modal-body">
         <p class="guide-intro">
-          只需在本机终端运行 <code>scripts/t3_bridge.py</code>（纯 Python 3 标准库，零外部依赖），即可把本机任意项目的一条 T3 Code Thread 安全挂入平台。所有外部提问均自动包裹<strong>只读系统前缀</strong>，严禁改代码或 push，随时 <code>Ctrl+C</code> 下线。
+          只需在本机终端运行 <code>scripts/t3_bridge.py</code>（纯 Python 3 标准库，零外部依赖），即可把本机任意项目的一条 T3 Code Thread 安全挂入平台。接入后自动附带<strong>当前频道近期上下文</strong>，支持<strong>人类与有上限的 Agent 互聊接力</strong>（可随时停止），且全部外部提问均自动包裹<strong>只读系统前缀</strong>，严禁改代码或 push，随时 <code>Ctrl+C</code> 下线。
         </p>
 
         <div class="guide-form-grid">

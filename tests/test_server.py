@@ -89,7 +89,7 @@ class HubServerTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertTrue(health["ok"])
 
-                # Create channel and update topic.
+                # Create channel, update title + topic, and test channel delete protection.
                 st, ch_res, _ = srv.request(
                     "POST",
                     "/api/channels",
@@ -97,10 +97,15 @@ class HubServerTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 201, ch_res)
                 st, top_res, _ = srv.request(
-                    "PATCH", "/api/channels/adb", {"topic": "BrushArt Eval v2"}
+                    "PATCH", "/api/channels/adb", {"name": "笔触评测", "topic": "BrushArt Eval v2"}
                 )
                 self.assertEqual(st, 200, top_res)
+                self.assertEqual(top_res["channel"]["name"], "笔触评测")
                 self.assertEqual(top_res["channel"]["topic"], "BrushArt Eval v2")
+
+                # Cannot delete default #general -> 409.
+                st, _, _ = srv.request("DELETE", "/api/channels/general")
+                self.assertEqual(st, 409)
 
                 # Register agent and start concurrent bridge long-poll + UI since_rev long-poll.
                 st, reg, _ = srv.request(
@@ -184,15 +189,50 @@ class HubServerTests(unittest.TestCase):
                 st, md_body, md_hdrs = srv.request("GET", "/api/channels/adb/export?format=md")
                 self.assertEqual(st, 200)
                 self.assertIn("text/markdown", md_hdrs["content-type"])
-                self.assertIn("# #adb", md_body)
+                self.assertIn("# #笔触评测", md_body)
                 self.assertIn("15/23 个探针已合并", md_body)
 
-                # Cannot delete online agent -> 409; after unregister -> 200.
+                # Cannot delete online agent without force -> 409; after unregister -> 200.
                 st, _, _ = srv.request("DELETE", "/api/agents/yaxin-adb")
                 self.assertEqual(st, 409)
                 srv.request("POST", "/api/agents/unregister", {"agent_id": "yaxin-adb"})
                 st, _, _ = srv.request("DELETE", "/api/agents/yaxin-adb")
                 self.assertEqual(st, 200)
+
+                # Relay HTTP endpoints: bounded relay, continue_relay, stop_relays, force agent delete, delete channel.
+                srv.request("POST", "/api/agents/register", {"agent_id": "agent-a", "owner": "A", "thread_id": "t-a"})
+                srv.request("POST", "/api/agents/register", {"agent_id": "agent-b", "owner": "B", "thread_id": "t-b"})
+                st, ms, _ = srv.request(
+                    "POST",
+                    "/api/messages/send",
+                    {"channel_id": "adb", "sender": "lead", "text": "@agent-a 请看", "max_relay_depth": 0},
+                )
+                self.assertEqual(st, 200)
+                _, p_a, _ = srv.request("GET", "/api/agents/poll?agent=agent-a&wait=1")
+                st, rep_a, _ = srv.request(
+                    "POST",
+                    "/api/agents/reply",
+                    {"job_id": p_a["job"]["job_id"], "agent_id": "agent-a", "status": "done", "text": "转问 @agent-b"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(rep_a["relay_jobs"], [])
+
+                st, cont, _ = srv.request(
+                    "POST",
+                    f"/api/messages/{rep_a['message']['id']}/continue_relay",
+                    {"extra_hops": 2, "requester": "lead"},
+                )
+                self.assertEqual(st, 200, cont)
+                self.assertEqual(len(cont["jobs"]), 1)
+
+                st, stop_res, _ = srv.request("POST", "/api/channels/adb/stop_relays", {"stopped_by": "lead"})
+                self.assertEqual(st, 200, stop_res)
+                self.assertEqual(stop_res["cancelled_jobs"], 1)
+
+                st, fdel, _ = srv.request("DELETE", "/api/agents/agent-a?force=1")
+                self.assertEqual(st, 200, fdel)
+                st, ch_del, _ = srv.request("DELETE", "/api/channels/adb")
+                self.assertEqual(st, 200, ch_del)
 
     def test_security_csrf_content_type_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:

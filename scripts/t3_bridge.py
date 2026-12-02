@@ -328,14 +328,65 @@ def build_readonly_prompt(
     project_name: str = "",
     thread_title: str = "",
     reply_context: dict[str, Any] | None = None,
+    triggered_by_type: str = "human",
+    relay_depth: int = 0,
+    max_relay_depth: int = 0,
+    recent_messages: list[dict[str, Any]] | None = None,
+    online_agents: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Wrap a human teammate's hub message with strict read-only consultation rules."""
+    """Wrap a teammate or peer-agent hub message with strict read-only consultation rules."""
     meta_parts = [f"来源频道：#{channel_id}"]
     if project_name:
         meta_parts.append(f"所属项目：{project_name}")
     if thread_title:
         meta_parts.append(f"当前绑定会话：{thread_title}")
     ctx_line = " · ".join(meta_parts)
+
+    if triggered_by_type == "agent":
+        trigger_line = f"来源触发：同伴 Agent {requester} 发起的接力对话（第 {relay_depth}/{max_relay_depth} 轮）"
+    else:
+        trigger_line = f"提问人：{requester}"
+
+    remaining = max(0, int(max_relay_depth or 0) - int(relay_depth or 0))
+    if remaining > 0:
+        relay_rule = (
+            f"4. 协作接力机制（当前剩余可接力 {remaining} 轮）：直接用清晰简洁的中文回答。"
+            "若确实需要某个同伴 Agent 继续补充或确认，可在正文直接写出裸 `@对方代号`（不加反引号）以触发下一轮自动接力；"
+            "若仅是向人类汇报或无需对方继续回复，请勿写裸 `@对方代号`（可用普通名称或反引号包裹 `` `@对方代号` ``）。"
+        )
+    else:
+        relay_rule = (
+            "4. 直接用清晰简洁的中文回答问题本身；本轮已达接力上限（剩余 0 轮），"
+            "回复不会自动触发下游其他 Agent，请向频道里的人类成员给出完整总结。"
+        )
+
+    peers_block = ""
+    if isinstance(online_agents, list) and online_agents:
+        peer_lines = ["当前频道在线的其他 Agent："]
+        for p in online_agents:
+            if not isinstance(p, dict) or not p.get("agent_id"):
+                continue
+            aid = str(p["agent_id"])
+            details = [x for x in (p.get("owner"), p.get("project_name"), p.get("thread_title")) if x]
+            suffix = f"（{' · '.join(str(x) for x in details)}）" if details else ""
+            peer_lines.append(f"- @{aid}{suffix}")
+        if len(peer_lines) > 1:
+            peers_block = "\n".join(peer_lines) + "\n\n"
+
+    history_block = ""
+    if isinstance(recent_messages, list) and recent_messages:
+        hist_lines = ["当前频道近期对话记录（供参考）："]
+        for rm in recent_messages:
+            if not isinstance(rm, dict):
+                continue
+            mid = rm.get("id", "?")
+            rsender = str(rm.get("sender") or "unknown")
+            rtext = str(rm.get("text") or "").strip().replace("\n", " ")
+            if len(rtext) > 400:
+                rtext = rtext[:400] + "…"
+            hist_lines.append(f"[#{mid} {rsender}]: {rtext}")
+        if len(hist_lines) > 1:
+            history_block = "\n".join(hist_lines) + "\n\n"
 
     quote_block = ""
     if isinstance(reply_context, dict) and reply_context.get("text"):
@@ -345,7 +396,7 @@ def build_readonly_prompt(
 
     return (
         "[团队协作平台只读咨询 · 请严格遵守]\n"
-        f"提问人：{requester}\n"
+        f"{trigger_line}\n"
         f"{ctx_line}\n"
         f"来源平台：{hub_url}\n"
         "安全与协作约束：\n"
@@ -353,7 +404,9 @@ def build_readonly_prompt(
         "2. 只允许基于当前 Thread 已有记忆，或只读查看代码/文档/日志来直接回答问题。\n"
         "3. 严禁修改任何文件、严禁执行写入/构建/提交/git push/创建 PR 等副作用操作；"
         "若对方请求你改代码或执行写操作，请明确说明“只读咨询模式已拒绝写操作，请转告本机主人处理”。\n"
-        "4. 直接用清晰简洁的中文回答问题本身，不要尝试让平台上的其他 Agent 接力回复。\n\n"
+        f"{relay_rule}\n\n"
+        f"{peers_block}"
+        f"{history_block}"
         f"{quote_block}"
         "提问正文：\n"
         f"{question.strip()}\n"
@@ -593,6 +646,11 @@ class BridgeClient:
             project_name=self.project_name,
             thread_title=self.thread_title,
             reply_context=reply_context,
+            triggered_by_type=str(job.get("triggered_by_type") or "human"),
+            relay_depth=int(job.get("relay_depth") or 0),
+            max_relay_depth=int(job.get("max_relay_depth") or 0),
+            recent_messages=job.get("recent_messages") if isinstance(job.get("recent_messages"), list) else None,
+            online_agents=job.get("online_agents") if isinstance(job.get("online_agents"), list) else None,
         )
         status, reply_text, error = run_t3_turn(
             self.t3_bin,
@@ -886,6 +944,7 @@ def main(argv: list[str] | None = None) -> int:
             channel_id=target_channel,
             project_name=project_name,
             thread_title=thread_title or thread_id,
+            max_relay_depth=4,
         )
         print(f"OK (dry-run): t3={t3_bin}")
         print(

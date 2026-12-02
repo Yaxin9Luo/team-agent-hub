@@ -28,8 +28,10 @@ const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g)).map(m => m[1]);
 const els = new Map();
 const docListeners = new Map();
 const storage = new Map();
+const copiedRecords = [];
+let lastCreatedTextarea = null;
 
-function makeClassList(el) {
+function makeClassList() {
   const set = new Set();
   return {
     add: (...cls) => cls.forEach(c => set.add(c)),
@@ -46,7 +48,7 @@ function makeEl(id) {
     id,
     innerHTML: "",
     textContent: "",
-    value: "",
+    value: id === "relay-depth-select" ? "4" : "",
     hidden: false,
     disabled: false,
     checked: id === "search-all-channels",
@@ -67,7 +69,7 @@ function makeEl(id) {
     },
     dispatchEvent: (ev) => {
       const fns = listeners.get(ev.type) || [];
-      fns.forEach(fn => fn(ev));
+      return Promise.all(fns.map(fn => fn(ev)));
     },
     appendChild: (child) => { child.parentNode = el; el.children.push(child); return child; },
     removeChild: (child) => { el.children = el.children.filter(c => c !== child); return child; },
@@ -75,9 +77,10 @@ function makeEl(id) {
     querySelectorAll: () => [],
     closest: () => null,
     focus: () => {},
+    select: () => { el._selected = true; },
     click: () => {},
     scrollIntoView: () => {},
-    setSelectionRange: () => {},
+    setSelectionRange: (a, b) => { el._selRange = [a, b]; },
   };
   return el;
 }
@@ -93,12 +96,27 @@ const getEl = (id) => {
 
 const document = {
   readyState: "complete",
+  activeElement: null,
   documentElement: makeEl("html"),
   body: makeEl("body"),
   getElementById: getEl,
   querySelector: () => null,
   querySelectorAll: () => [],
-  createElement: (tag) => makeEl("created-" + tag),
+  createElement: (tag) => {
+    const created = makeEl("created-" + tag);
+    if (tag === "textarea") lastCreatedTextarea = created;
+    return created;
+  },
+  execCommand: (cmd) => {
+    if (cmd === "copy" && lastCreatedTextarea && lastCreatedTextarea.parentNode === document.body) {
+      copiedRecords.push({
+        value: lastCreatedTextarea.value,
+        selected: Boolean(lastCreatedTextarea._selected),
+      });
+      return true;
+    }
+    return false;
+  },
   addEventListener: (ev, fn) => {
     if (!docListeners.has(ev)) docListeners.set(ev, []);
     docListeners.get(ev).push(fn);
@@ -106,7 +124,9 @@ const document = {
 };
 
 const windowObj = {
+  isSecureContext: false,
   location: { origin: base, hash: "" },
+  confirm: () => true,
   addEventListener: () => {},
 };
 windowObj.window = windowObj;
@@ -153,6 +173,17 @@ const until = async (desc, pred) => {
   assert(xss.includes('<table class="md-table">'), "markdown table rendered");
   assert(xss.includes('data-mention="yaxin-adb"'), "@mention pill rendered");
 
+  // 1b. Non-HTTPS HTTP copy fallback (navigator.clipboard undefined -> textarea + execCommand('copy'))
+  const fakeBtn = makeEl("copy-btn-sample");
+  fakeBtn.textContent = "复制";
+  const copyOk = await hub.copyText("hello plain http copy", "已复制", fakeBtn);
+  assert.strictEqual(copyOk, true, "execCommand fallback must succeed over plain HTTP");
+  assert.strictEqual(copiedRecords.length, 1);
+  assert.strictEqual(copiedRecords[0].value, "hello plain http copy");
+  assert.strictEqual(copiedRecords[0].selected, true);
+  assert.strictEqual(fakeBtn.textContent, "已复制 ✓");
+  assert.strictEqual(document.body.children.filter(c => c.id === "created-textarea").length, 0);
+
   // 2. Slug & bridge command checks
   assert.strictEqual(hub.slugifyChannel(" #Infra-Lab! "), "infra-lab");
   const cmd = hub.buildBridgeCommand({
@@ -172,6 +203,11 @@ const until = async (desc, pred) => {
   // 3. Live DOM flow against running hub server
   await until("initial #general load", () => getEl("active-channel-title").textContent === "#general");
 
+  // Default #general cannot be deleted
+  getEl("channel-settings-btn").onclick();
+  assert.strictEqual(getEl("delete-channel-btn").hidden, true);
+  getEl("modal-edit-topic").hidden = true;
+
   // Create channel #adb via form
   getEl("new-channel-btn").onclick();
   assert.strictEqual(getEl("modal-new-channel").hidden, false);
@@ -180,13 +216,20 @@ const until = async (desc, pred) => {
   await getEl("form-new-channel").onsubmit({ preventDefault: () => {} });
   await until("switched to #adb", () => getEl("active-channel-title").textContent === "#adb");
 
-  // Edit topic via modal
+  // Edit title + topic via channel settings modal (#delete-channel-btn visible for non-default)
   getEl("edit-topic-btn").onclick();
+  assert.strictEqual(getEl("delete-channel-btn").hidden, false);
+  getEl("edit-channel-name-input").value = "笔触评测";
   getEl("edit-topic-input").value = "BrushArt Eval Sync";
   await getEl("form-edit-topic").onsubmit({ preventDefault: () => {} });
-  await until("topic updated", () => getEl("active-channel-topic").textContent === "BrushArt Eval Sync");
+  await until(
+    "channel title and topic updated",
+    () =>
+      getEl("active-channel-title").textContent === "#笔触评测" &&
+      getEl("active-channel-topic").textContent === "BrushArt Eval Sync"
+  );
 
-  // Register an agent via API and wait for UI agent directory update
+  // Register two agents via API and wait for UI agent directory update
   await liveFetch("/api/agents/register", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -199,10 +242,24 @@ const until = async (desc, pred) => {
       host: "mac",
     }),
   });
-  await until("agent rendered in sidebar", () => getEl("agent-list").innerHTML.includes("@yaxin-adb"));
+  await liveFetch("/api/agents/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      agent_id: "xiaofu",
+      owner: "XxFChen",
+      project_name: "Artificial-Desgin-Bench",
+      thread_id: "tid-2",
+      thread_title: "Eval Pipeline",
+      host: "mac2",
+    }),
+  });
+  await until("agents rendered in sidebar", () => getEl("agent-list").innerHTML.includes("@yaxin-adb"));
   assert(getEl("agent-list").innerHTML.includes("Artificial-Desgin-Bench"));
 
-  // Send human @mention message from UI
+  // Send human @mention message with relay depth = 0
+  getEl("relay-depth-select").value = "0";
+  await getEl("relay-depth-select").dispatchEvent({ type: "change" });
   getEl("sender-name-input").value = "xxf";
   getEl("message-input").value = "@yaxin-adb 当前进度怎样？";
   await getEl("send-btn").onclick();
@@ -210,8 +267,9 @@ const until = async (desc, pred) => {
     getEl("message-list").innerHTML.includes("当前进度怎样？") &&
     getEl("message-list").innerHTML.includes("排队中")
   );
+  assert.strictEqual(getEl("stop-relay-btn").hidden, false, "stop-relay button visible while job queued");
 
-  // Poll job and submit agent reply via API
+  // Poll job and submit agent reply mentioning @xiaofu (with max_relay_depth=0 -> should NOT auto-dispatch, wait: max_relay_depth=0 skips peer_mentions; test max_relay_depth=1 then depth 2 capped!)
   const pollResp = await liveFetch("/api/agents/poll?agent=yaxin-adb&wait=1").then(r => r.json());
   assert(pollResp.job && pollResp.job.job_id, "job should be queued for yaxin-adb");
   await liveFetch("/api/agents/reply", {
@@ -229,6 +287,55 @@ const until = async (desc, pred) => {
     getEl("message-list").innerHTML.includes("<strong>18/23</strong>")
   );
 
+  // Test relay depth=2 capped -> continue_relay -> stop_relays
+  getEl("relay-depth-select").value = "2";
+  await getEl("relay-depth-select").dispatchEvent({ type: "change" });
+  getEl("message-input").value = "@yaxin-adb 启动接力测试";
+  await getEl("send-btn").onclick();
+  const pj1 = await liveFetch("/api/agents/poll?agent=yaxin-adb&wait=1").then(r => r.json());
+  await liveFetch("/api/agents/reply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: pj1.job.job_id, agent_id: "yaxin-adb", status: "done", text: "请 @xiaofu 看下" }),
+  });
+  const pj2 = await liveFetch("/api/agents/poll?agent=xiaofu&wait=1").then(r => r.json());
+  await liveFetch("/api/agents/reply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: pj2.job.job_id, agent_id: "xiaofu", status: "done", text: "请 @yaxin-adb 确认" }),
+  });
+  const pj3 = await liveFetch("/api/agents/poll?agent=yaxin-adb&wait=1").then(r => r.json());
+  const repCapped = await liveFetch("/api/agents/reply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: pj3.job.job_id, agent_id: "yaxin-adb", status: "done", text: "请 @xiaofu 最后确认" }),
+  }).then(r => r.json());
+  await until("capped relay banner rendered", () =>
+    getEl("message-list").innerHTML.includes("继续接力 (+2 轮)")
+  );
+
+  // Simulate clicking continue-relay button via #message-list click handler
+  const fakeContTarget = makeEl("cont-target");
+  fakeContTarget.setAttribute("data-continue-relay", String(repCapped.message.id));
+  fakeContTarget.closest = (sel) => (sel === "[data-continue-relay]" ? fakeContTarget : null);
+  await getEl("message-list").dispatchEvent({ type: "click", target: fakeContTarget });
+  await until("stop-relay shown after continue", () => getEl("stop-relay-btn").hidden === false);
+  await getEl("stop-relay-btn").onclick();
+  await until("cancelled pill shown", () => getEl("message-list").innerHTML.includes("已停止接力"));
+
+  // Unregister xiaofu and delete it directly via sidebar delete button handler
+  await liveFetch("/api/agents/unregister", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent_id: "xiaofu" }),
+  });
+  await until("offline delete button rendered", () => getEl("agent-list").innerHTML.includes('data-delete-agent="xiaofu"'));
+  const fakeDelAgent = makeEl("del-xiaofu");
+  fakeDelAgent.setAttribute("data-delete-agent", "xiaofu");
+  fakeDelAgent.closest = (sel) => (sel === "[data-delete-agent]" ? fakeDelAgent : null);
+  await getEl("agent-list").dispatchEvent({ type: "click", target: fakeDelAgent });
+  await until("xiaofu removed from sidebar", () => !getEl("agent-list").innerHTML.includes("@xiaofu"));
+
   // Search drawer flow
   getEl("open-search-btn").onclick();
   getEl("search-input").value = "探针验证";
@@ -240,6 +347,14 @@ const until = async (desc, pred) => {
   assert(getEl("guide-cmd-dryrun").textContent.includes("--dry-run"));
   assert(getEl("guide-cmd-live").textContent.includes("scripts/t3_bridge.py"));
 
+  const finalTitle = getEl("active-channel-title").textContent;
+  const finalTopic = getEl("active-channel-topic").textContent;
+  const finalAgentCount = getEl("agent-count-badge").textContent;
+
+  // Delete custom channel #adb and verify switch back to #general
+  await getEl("delete-channel-btn").onclick();
+  await until("switched back to #general after delete", () => getEl("active-channel-title").textContent === "#general");
+
   // Stop background poll loop cleanly before exiting
   const st = hub.getState();
   if (st.pollTimer) clearTimeout(st.pollTimer);
@@ -247,9 +362,10 @@ const until = async (desc, pred) => {
 
   process.stdout.write(JSON.stringify({
     ok: true,
-    channel: getEl("active-channel-title").textContent,
-    topic: getEl("active-channel-topic").textContent,
-    agentCount: getEl("agent-count-badge").textContent,
+    channel: finalTitle,
+    topic: finalTopic,
+    agentCount: finalAgentCount,
+    afterDelete: getEl("active-channel-title").textContent,
   }));
   process.exit(0);
 })().catch(err => {
@@ -285,9 +401,10 @@ class FrontendTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
                 out = json.loads(proc.stdout)
                 self.assertTrue(out["ok"])
-                self.assertEqual(out["channel"], "#adb")
+                self.assertEqual(out["channel"], "#笔触评测")
                 self.assertEqual(out["topic"], "BrushArt Eval Sync")
                 self.assertEqual(out["agentCount"], "1/1")
+                self.assertEqual(out["afterDelete"], "#general")
             finally:
                 srv.shutdown()
                 srv.server_close()

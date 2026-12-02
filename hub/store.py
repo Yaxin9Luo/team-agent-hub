@@ -1,9 +1,12 @@
-"""Thread-safe multi-channel human-to-agent consultation store.
+"""Thread-safe multi-channel human-to-agent and bounded agent-to-agent consultation store.
 
 Design & security guarantees:
-- Only human messages (``sender_type="human"``) can enqueue dispatch jobs for mentioned agents.
-- Agent replies (``sender_type="agent"``) are always leaf messages with ``mentions=[]`` and never
-  trigger downstream agent dispatches (preventing agent-to-agent loops and token runaway).
+- Human messages (``sender_type="human"``) initiate dispatch chains with a configurable
+  ``max_relay_depth`` (default 4, ``0`` enforces strict one-way human-only dispatch).
+- Bounded agent-to-agent relay: when ``max_relay_depth > 0``, an agent reply can mention
+  registered peer agents outside backticks/code blocks up to the chain hop & job caps.
+  Self-mentions are ignored, code/backtick quotes do not trigger relay, and humans can
+  stop active relays or manually continue capped relays at any time.
 - Channel metadata and agent directory persist via atomic tmp+os.replace JSON writes;
   channel messages persist append-only in ``channels/<channel_id>/messages.jsonl`` so the store
   remains stable on DolphinFS / BeeGFS FUSE without SQLite file locking issues.
@@ -15,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -23,6 +27,8 @@ from typing import Any
 AGENT_ID_PAT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 CHANNEL_ID_PAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 MENTION_PAT = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})")
+FENCED_CODE_PAT = re.compile(r"```[\s\S]*?```")
+INLINE_CODE_PAT = re.compile(r"`[^`\n]+`")
 
 DEFAULT_CHANNEL_ID = "general"
 DEFAULT_CHANNEL_TOPIC = "团队跨项目 AI Agent 协作大厅 · @某个agent 进行只读上下文咨询"
@@ -33,9 +39,18 @@ MAX_POLL_WAIT_S = 25.0
 MAX_UI_WAIT_S = 15.0
 MAX_MESSAGE_CHARS = 16000
 MAX_SENDER_CHARS = 60
+MAX_CHANNEL_NAME_CHARS = 48
 MAX_TOPIC_CHARS = 240
 MAX_HISTORY_PER_CHANNEL = 1000
 MAX_JOBS = 1000
+
+DEFAULT_MAX_RELAY_DEPTH = 4
+MAX_ALLOWED_RELAY_DEPTH = 8
+MAX_TARGETS_PER_AGENT_MSG = 3
+MAX_JOBS_PER_CHAIN = 10
+RECENT_CONTEXT_LIMIT = 8
+RECENT_CONTEXT_MSG_CHARS = 800
+
 VALID_REPLY_STATUSES = ("done", "needs_approval", "failed")
 
 
@@ -87,11 +102,21 @@ def normalize_channels_list(raw: Any) -> list[str]:
     return out
 
 
-def extract_mentions(text: str, extra_targets: list[str] | None = None) -> list[str]:
+def extract_mentions(
+    text: str,
+    extra_targets: list[str] | None = None,
+    *,
+    ignore_code: bool = False,
+) -> list[str]:
     """Return deduplicated valid agent handles mentioned in ``text`` and ``extra_targets``."""
+    scan_text = text or ""
+    if ignore_code:
+        scan_text = FENCED_CODE_PAT.sub(" ", scan_text)
+        scan_text = INLINE_CODE_PAT.sub(" ", scan_text)
+
     out: list[str] = []
     seen: set[str] = set()
-    for match in MENTION_PAT.findall(text or ""):
+    for match in MENTION_PAT.findall(scan_text):
         aid = match.lower()
         if AGENT_ID_PAT.fullmatch(aid) and aid not in seen:
             seen.add(aid)
@@ -105,6 +130,20 @@ def extract_mentions(text: str, extra_targets: list[str] | None = None) -> list[
                 seen.add(aid)
                 out.append(aid)
     return out
+
+
+def _validate_relay_depth(raw: Any) -> int:
+    if raw is None:
+        return DEFAULT_MAX_RELAY_DEPTH
+    if isinstance(raw, bool):
+        raise ValueError("max_relay_depth must be an integer")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("max_relay_depth must be an integer") from None
+    if val < 0 or val > MAX_ALLOWED_RELAY_DEPTH:
+        raise ValueError(f"max_relay_depth must be between 0 and {MAX_ALLOWED_RELAY_DEPTH}")
+    return val
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -141,6 +180,17 @@ def _build_reply_preview(msg: dict[str, Any]) -> dict[str, Any]:
         "sender": msg["sender"],
         "sender_type": msg["sender_type"],
         "excerpt": _clean_single_line(msg.get("text") or "", 120),
+    }
+
+
+def _build_reply_context(msg: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return None
+    return {
+        "id": msg["id"],
+        "sender": msg["sender"],
+        "sender_type": msg["sender_type"],
+        "text": str(msg.get("text") or "")[:1000],
     }
 
 
@@ -192,7 +242,12 @@ def _public_agent(
     }
 
 
-def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+def _public_job(
+    job: dict[str, Any],
+    *,
+    recent_messages: list[dict[str, Any]] | None = None,
+    online_agents: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     return {
         "job_id": job["job_id"],
         "channel_id": job["channel_id"],
@@ -202,6 +257,13 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
         "sender": job["sender"],
         "text": job["text"],
         "reply_context": dict(job["reply_context"]) if isinstance(job.get("reply_context"), dict) else None,
+        "chain_id": job.get("chain_id") or "",
+        "relay_depth": int(job.get("relay_depth") or 0),
+        "max_relay_depth": int(job.get("max_relay_depth") or 0),
+        "triggered_by": job.get("triggered_by") or job["sender"],
+        "triggered_by_type": job.get("triggered_by_type") or "human",
+        "recent_messages": list(recent_messages) if recent_messages is not None else [],
+        "online_agents": list(online_agents) if online_agents is not None else [],
         "status": job["status"],
         "created_at": job["created_at"],
         "updated_at": job["updated_at"],
@@ -234,6 +296,7 @@ class HubStore:
         self._agents: dict[str, dict[str, Any]] = {}
         self._jobs: list[dict[str, Any]] = []
         self._jobs_by_id: dict[str, dict[str, Any]] = {}
+        self._chains: dict[str, dict[str, Any]] = {}
         self._next_msg_id = 1
         self._load_persisted()
 
@@ -259,7 +322,7 @@ class HubStore:
                     ts = str(item.get("created_at") or _utc_iso())
                     self._channels[cid] = {
                         "channel_id": cid,
-                        "name": _clean_single_line(item.get("name") or cid, 32) or cid,
+                        "name": _clean_single_line(item.get("name") or cid, MAX_CHANNEL_NAME_CHARS) or cid,
                         "topic": _clean_single_line(item.get("topic"), MAX_TOPIC_CHARS),
                         "is_default": bool(item.get("is_default") or cid == DEFAULT_CHANNEL_ID),
                         "created_by": _clean_single_line(item.get("created_by") or "system", MAX_SENDER_CHARS),
@@ -443,6 +506,114 @@ class HubStore:
             )
         ]
 
+    def _build_recent_context_locked(
+        self,
+        cid: str,
+        *,
+        exclude_msg_id: int,
+        limit: int = RECENT_CONTEXT_LIMIT,
+    ) -> list[dict[str, Any]]:
+        chan_msgs = self._messages_by_channel.get(cid, [])
+        prior = [m for m in chan_msgs if int(m.get("id") or 0) < int(exclude_msg_id)]
+        return [
+            {
+                "id": m["id"],
+                "ts": m.get("ts") or "",
+                "sender": m.get("sender") or "",
+                "sender_type": m.get("sender_type") or "human",
+                "text": str(m.get("text") or "")[:RECENT_CONTEXT_MSG_CHARS],
+            }
+            for m in prior[-limit:]
+        ]
+
+    def _build_online_peers_locked(
+        self,
+        cid: str,
+        *,
+        exclude_agent_id: str,
+        now: float,
+    ) -> list[dict[str, Any]]:
+        peers: list[dict[str, Any]] = []
+        for aid, rec in sorted(self._agents.items()):
+            if aid == exclude_agent_id:
+                continue
+            if not self._is_agent_online_locked(rec, now):
+                continue
+            subscribed = list(rec.get("channels") or [])
+            if subscribed and cid not in subscribed:
+                continue
+            peers.append(
+                {
+                    "agent_id": aid,
+                    "owner": rec.get("owner") or aid,
+                    "project_name": rec.get("project_name") or "",
+                    "thread_title": rec.get("thread_title") or "",
+                }
+            )
+        return peers
+
+    def _create_dispatch_job_locked(
+        self,
+        *,
+        cid: str,
+        channel_name: str,
+        msg_id: int,
+        target: str,
+        sender: str,
+        text: str,
+        reply_context: dict[str, Any] | None,
+        chain_id: str,
+        relay_depth: int,
+        max_relay_depth: int,
+        triggered_by: str,
+        triggered_by_type: str,
+        now: float,
+        ts: str,
+    ) -> dict[str, Any] | None:
+        rec = self._agents.get(target)
+        if rec is None:
+            return None
+        subscribed = list(rec.get("channels") or [])
+        allowed = (not subscribed) or (cid in subscribed)
+        is_online = self._is_agent_online_locked(rec, now)
+        job_id = f"job-{msg_id}-{target}-{secrets.token_hex(3)}"
+
+        if not allowed:
+            status = "unsubscribed"
+            subs_txt = "、".join(f"#{c}" for c in subscribed)
+            error = f"@{target} 仅订阅了 {subs_txt}，未接入 #{cid}"
+        elif not is_online:
+            status = "offline"
+            error = f"@{target} 当前离线（其本机桥接脚本未运行）"
+        else:
+            status = "queued"
+            error = ""
+
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "channel_id": cid,
+            "channel_name": channel_name,
+            "message_id": msg_id,
+            "target_agent": target,
+            "sender": sender,
+            "text": text,
+            "reply_context": reply_context,
+            "chain_id": chain_id,
+            "relay_depth": relay_depth,
+            "max_relay_depth": max_relay_depth,
+            "triggered_by": triggered_by,
+            "triggered_by_type": triggered_by_type,
+            "status": status,
+            "created_at": ts,
+            "updated_at": ts,
+            "claimed_at_mono": None,
+            "reply_message_id": None,
+            "error": error,
+        }
+        self._jobs.append(job)
+        self._jobs_by_id[job_id] = job
+        return job
+
     # ------------------------------------------------------------------
     # Channels API
     # ------------------------------------------------------------------
@@ -485,22 +656,78 @@ class HubStore:
             self._bump_locked()
             return _public_channel(rec, self._channel_stats[cid])
 
-    def update_channel_topic(self, channel_id: Any, topic: Any) -> dict[str, Any]:
+    def update_channel(
+        self,
+        channel_id: Any,
+        *,
+        name: Any = None,
+        topic: Any = None,
+    ) -> dict[str, Any]:
+        """Update channel display title (``name``) and/or ``topic``."""
         cid = normalize_channel_id(channel_id)
-        if topic is not None and not isinstance(topic, str):
-            raise ValueError("topic must be a string")
-        clean_topic = _clean_single_line(topic or "", MAX_TOPIC_CHARS)
-        now_ts = _utc_iso()
+        if name is None and topic is None:
+            raise ValueError("请至少提供 name 或 topic")
 
+        clean_name: str | None = None
+        if name is not None:
+            if not isinstance(name, str):
+                raise ValueError("name must be a string")
+            clean_name = _clean_single_line(name.strip().lstrip("#"), MAX_CHANNEL_NAME_CHARS)
+            if not clean_name:
+                raise ValueError("频道标题不能为空")
+
+        clean_topic: str | None = None
+        if topic is not None:
+            if not isinstance(topic, str):
+                raise ValueError("topic must be a string")
+            clean_topic = _clean_single_line(topic, MAX_TOPIC_CHARS)
+
+        now_ts = _utc_iso()
         with self._cond:
             rec = self._channels.get(cid)
             if rec is None:
                 raise KeyError(f"频道 #{cid} 不存在")
-            rec["topic"] = clean_topic
+            if clean_name is not None:
+                rec["name"] = clean_name
+            if clean_topic is not None:
+                rec["topic"] = clean_topic
             rec["updated_at"] = now_ts
             self._save_channels_locked()
             self._bump_locked()
             return _public_channel(rec, self._channel_stats.get(cid))
+
+    def update_channel_topic(self, channel_id: Any, topic: Any) -> dict[str, Any]:
+        return self.update_channel(channel_id, topic="" if topic is None else topic)
+
+    def delete_channel(self, channel_id: Any) -> dict[str, Any]:
+        """Delete a non-default channel and its persisted messages."""
+        cid = normalize_channel_id(channel_id)
+        ts = _utc_iso()
+        with self._cond:
+            rec = self._channels.get(cid)
+            if rec is None:
+                raise KeyError(f"频道 #{cid} 不存在")
+            if cid == DEFAULT_CHANNEL_ID or rec.get("is_default"):
+                raise RuntimeError(f"默认频道 #{DEFAULT_CHANNEL_ID} 不可删除")
+
+            for job in self._jobs:
+                if job["channel_id"] == cid and job["status"] in ("queued", "thinking"):
+                    job["status"] = "cancelled"
+                    job["updated_at"] = ts
+                    job["error"] = f"频道 #{cid} 已删除"
+
+            for chain in self._chains.values():
+                if chain.get("channel_id") == cid:
+                    chain["stopped"] = True
+                    chain["stopped_by"] = "system"
+
+            del self._channels[cid]
+            self._messages_by_channel.pop(cid, None)
+            self._channel_stats.pop(cid, None)
+            shutil.rmtree(self.channels_dir / cid, ignore_errors=True)
+            self._save_channels_locked()
+            self._bump_locked()
+            return {"ok": True, "channel_id": cid, "deleted": True}
 
     # ------------------------------------------------------------------
     # Agents API
@@ -589,23 +816,32 @@ class HubStore:
             self._bump_locked()
             return {"ok": True, "agent_id": aid, "was_registered": was_registered, "ignored": False}
 
-    def remove_offline_agent(self, agent_id: Any) -> dict[str, Any]:
-        """Delete an offline agent entry from the directory."""
+    def remove_offline_agent(self, agent_id: Any, *, force: bool = False) -> dict[str, Any]:
+        """Delete an agent entry from the directory (refuses online agents unless ``force=True``)."""
         aid = normalize_agent_id(agent_id)
         now = time.monotonic()
+        ts = _utc_iso()
         with self._cond:
             rec = self._agents.get(aid)
             if rec is None:
                 raise KeyError(f"agent @{aid} 不存在")
-            if self._is_agent_online_locked(rec, now):
+            if self._is_agent_online_locked(rec, now) and not force:
                 raise RuntimeError(f"@{aid} 当前在线，请先在本地终止桥接进程后再移除")
+            if force:
+                for job in self._jobs:
+                    if job["target_agent"] == aid and job["status"] in ("queued", "thinking"):
+                        job["status"] = "failed"
+                        job["updated_at"] = ts
+                        job["error"] = "Agent 已被手动移除"
             del self._agents[aid]
             self._save_agents_locked()
             self._bump_locked()
-            return {"ok": True, "agent_id": aid, "removed": True}
+            return {"ok": True, "agent_id": aid, "removed": True, "forced": bool(force)}
+
+    remove_agent = remove_offline_agent
 
     # ------------------------------------------------------------------
-    # Messages & Dispatch Queue API
+    # Messages, Bounded Relay & Dispatch Queue API
     # ------------------------------------------------------------------
 
     def post_human_message(
@@ -616,6 +852,7 @@ class HubStore:
         text: Any,
         targets: list[str] | None = None,
         reply_to: Any = None,
+        max_relay_depth: Any = DEFAULT_MAX_RELAY_DEPTH,
     ) -> dict[str, Any]:
         """Post a human message in a channel and dispatch jobs to mentioned agents."""
         cid = normalize_channel_id(channel_id or DEFAULT_CHANNEL_ID)
@@ -629,6 +866,8 @@ class HubStore:
             raise ValueError("消息内容不能为空")
         if len(clean_text) > MAX_MESSAGE_CHARS:
             raise ValueError(f"消息过长（最多 {MAX_MESSAGE_CHARS} 字符）")
+
+        max_depth = _validate_relay_depth(max_relay_depth)
 
         reply_to_id: int | None = None
         if reply_to is not None:
@@ -655,15 +894,23 @@ class HubStore:
                 if target_msg is None:
                     raise ValueError(f"被引用消息 #{reply_to_id} 不在当前频道 #{cid} 中")
                 reply_preview = _build_reply_preview(target_msg)
-                reply_context = {
-                    "id": target_msg["id"],
-                    "sender": target_msg["sender"],
-                    "sender_type": target_msg["sender_type"],
-                    "text": str(target_msg.get("text") or "")[:1000],
-                }
+                reply_context = _build_reply_context(target_msg)
 
             msg_id = self._next_msg_id
             self._next_msg_id += 1
+            chain_id = f"chain-{msg_id}"
+            chain = {
+                "chain_id": chain_id,
+                "channel_id": cid,
+                "origin_message_id": msg_id,
+                "max_relay_depth": max_depth,
+                "max_jobs": MAX_JOBS_PER_CHAIN,
+                "jobs_created": 0,
+                "stopped": False,
+                "stopped_by": "",
+            }
+            self._chains[chain_id] = chain
+
             msg: dict[str, Any] = {
                 "id": msg_id,
                 "channel_id": cid,
@@ -674,6 +921,9 @@ class HubStore:
                 "mentions": mentions,
                 "reply_to": reply_to_id,
                 "reply_preview": reply_preview,
+                "chain_id": chain_id,
+                "relay_depth": 0,
+                "max_relay_depth": max_depth,
                 "job_id": None,
                 "agent_id": None,
                 "agent_meta": None,
@@ -682,43 +932,26 @@ class HubStore:
 
             created_jobs: list[dict[str, Any]] = []
             for target in mentions:
-                rec = self._agents.get(target)
-                if rec is None:
+                job = self._create_dispatch_job_locked(
+                    cid=cid,
+                    channel_name=ch.get("name") or cid,
+                    msg_id=msg_id,
+                    target=target,
+                    sender=clean_sender,
+                    text=clean_text,
+                    reply_context=reply_context,
+                    chain_id=chain_id,
+                    relay_depth=0,
+                    max_relay_depth=max_depth,
+                    triggered_by=clean_sender,
+                    triggered_by_type="human",
+                    now=now,
+                    ts=ts,
+                )
+                if job is None:
                     continue
-                subscribed = list(rec.get("channels") or [])
-                allowed = (not subscribed) or (cid in subscribed)
-                is_online = self._is_agent_online_locked(rec, now)
-                job_id = f"job-{msg_id}-{target}-{secrets.token_hex(3)}"
-
-                if not allowed:
-                    status = "unsubscribed"
-                    subs_txt = "、".join(f"#{c}" for c in subscribed)
-                    error = f"@{target} 仅订阅了 {subs_txt}，未接入 #{cid}"
-                elif not is_online:
-                    status = "offline"
-                    error = f"@{target} 当前离线（其本机桥接脚本未运行）"
-                else:
-                    status = "queued"
-                    error = ""
-
-                job: dict[str, Any] = {
-                    "job_id": job_id,
-                    "channel_id": cid,
-                    "channel_name": ch.get("name") or cid,
-                    "message_id": msg_id,
-                    "target_agent": target,
-                    "sender": clean_sender,
-                    "text": clean_text,
-                    "reply_context": reply_context,
-                    "status": status,
-                    "created_at": ts,
-                    "updated_at": ts,
-                    "claimed_at_mono": None,
-                    "reply_message_id": None,
-                    "error": error,
-                }
-                self._jobs.append(job)
-                self._jobs_by_id[job_id] = job
+                if job["status"] == "queued":
+                    chain["jobs_created"] += 1
                 created_jobs.append(_public_job(job))
 
             self._prune_jobs_locked()
@@ -752,8 +985,21 @@ class HubStore:
                             job["status"] = "thinking"
                             job["claimed_at_mono"] = now
                             job["updated_at"] = _utc_iso()
+                            recent_msgs = self._build_recent_context_locked(
+                                job["channel_id"],
+                                exclude_msg_id=int(job["message_id"]),
+                            )
+                            online_peers = self._build_online_peers_locked(
+                                job["channel_id"],
+                                exclude_agent_id=aid,
+                                now=now,
+                            )
                             self._bump_locked()
-                            return _public_job(job)
+                            return _public_job(
+                                job,
+                                recent_messages=recent_msgs,
+                                online_agents=online_peers,
+                            )
 
                 remaining = deadline - now
                 if remaining <= 0:
@@ -769,7 +1015,7 @@ class HubStore:
         text: Any = "",
         error: Any = "",
     ) -> dict[str, Any]:
-        """Record an agent's leaf reply for ``job_id``. Never creates downstream agent jobs."""
+        """Record an agent's reply for ``job_id`` and optionally relay to peer agents up to chain caps."""
         aid = normalize_agent_id(agent_id)
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id 不能为空")
@@ -806,15 +1052,82 @@ class HubStore:
             if job["status"] not in ("queued", "thinking"):
                 raise ValueError(f"job {job_id!r} already finalized with status {job['status']!r}")
 
+            cid = job["channel_id"]
+            ch = self._channels.get(cid)
+            if ch is None:
+                raise KeyError(f"频道 #{cid} 不存在")
+
             rec = self._agents.get(aid)
             if rec is not None:
                 rec["last_seen_mono"] = now
                 rec["last_seen_at"] = ts
 
-            cid = job["channel_id"]
             chan_msgs = self._messages_by_channel.get(cid, [])
             parent_msg = next((m for m in chan_msgs if m.get("id") == job["message_id"]), None)
             reply_preview = _build_reply_preview(parent_msg) if parent_msg is not None else None
+            relay_reply_ctx = _build_reply_context(parent_msg)
+
+            chain_id = str(job.get("chain_id") or "")
+            chain = self._chains.get(chain_id) if chain_id else None
+            relay_depth = int(job.get("relay_depth") or 0)
+            max_relay_depth = int(chain["max_relay_depth"] if chain else (job.get("max_relay_depth") or 0))
+            max_chain_jobs = int(chain.get("max_jobs", MAX_JOBS_PER_CHAIN) if chain else MAX_JOBS_PER_CHAIN)
+
+            peer_mentions: list[str] = []
+            if clean_status == "done" and max_relay_depth > 0:
+                raw_mentions = extract_mentions(clean_text, ignore_code=True)
+                peer_mentions = [t for t in raw_mentions if t != aid and t in self._agents]
+
+            msg_id = self._next_msg_id
+            self._next_msg_id += 1
+
+            relay_jobs: list[dict[str, Any]] = []
+            relay_capped = False
+            relay_cap_reason = ""
+            capped_targets: list[str] = []
+
+            if peer_mentions:
+                next_depth = relay_depth + 1
+                if chain and chain.get("stopped"):
+                    relay_capped = True
+                    relay_cap_reason = "该对话链已被手动停止接力"
+                    capped_targets = peer_mentions[:MAX_TARGETS_PER_AGENT_MSG]
+                elif next_depth > max_relay_depth:
+                    relay_capped = True
+                    relay_cap_reason = f"已达自动接力上限（{max_relay_depth} 轮）"
+                    capped_targets = peer_mentions[:MAX_TARGETS_PER_AGENT_MSG]
+                elif chain and int(chain.get("jobs_created") or 0) >= max_chain_jobs:
+                    relay_capped = True
+                    relay_cap_reason = f"已达单链最大任务数上限（{max_chain_jobs}）"
+                    capped_targets = peer_mentions[:MAX_TARGETS_PER_AGENT_MSG]
+                else:
+                    for target in peer_mentions[:MAX_TARGETS_PER_AGENT_MSG]:
+                        if chain and int(chain.get("jobs_created") or 0) >= max_chain_jobs:
+                            relay_capped = True
+                            relay_cap_reason = f"已达单链最大任务数上限（{max_chain_jobs}）"
+                            capped_targets.append(target)
+                            continue
+                        rjob = self._create_dispatch_job_locked(
+                            cid=cid,
+                            channel_name=ch.get("name") or cid,
+                            msg_id=msg_id,
+                            target=target,
+                            sender=f"@{aid}",
+                            text=clean_text,
+                            reply_context=relay_reply_ctx,
+                            chain_id=chain_id,
+                            relay_depth=next_depth,
+                            max_relay_depth=max_relay_depth,
+                            triggered_by=f"@{aid}",
+                            triggered_by_type="agent",
+                            now=now,
+                            ts=ts,
+                        )
+                        if rjob is None:
+                            continue
+                        if rjob["status"] == "queued" and chain is not None:
+                            chain["jobs_created"] = int(chain.get("jobs_created") or 0) + 1
+                        relay_jobs.append(_public_job(rjob))
 
             agent_meta = {
                 "owner": (rec or {}).get("owner") or aid,
@@ -824,9 +1137,6 @@ class HubStore:
                 "status": clean_status,
             }
 
-            msg_id = self._next_msg_id
-            self._next_msg_id += 1
-            # Agent replies are strictly leaf nodes (`mentions=[]`) and never trigger dispatch jobs.
             msg: dict[str, Any] = {
                 "id": msg_id,
                 "channel_id": cid,
@@ -834,9 +1144,15 @@ class HubStore:
                 "sender_type": "agent",
                 "sender": f"@{aid}",
                 "text": clean_text,
-                "mentions": [],
+                "mentions": peer_mentions,
                 "reply_to": job["message_id"],
                 "reply_preview": reply_preview,
+                "chain_id": chain_id,
+                "relay_depth": relay_depth,
+                "max_relay_depth": max_relay_depth,
+                "relay_capped": relay_capped,
+                "relay_cap_reason": relay_cap_reason,
+                "capped_targets": capped_targets,
                 "job_id": job["job_id"],
                 "agent_id": aid,
                 "agent_meta": agent_meta,
@@ -847,8 +1163,198 @@ class HubStore:
             job["updated_at"] = ts
             job["reply_message_id"] = msg_id
             job["error"] = clean_err
+            self._prune_jobs_locked()
             self._bump_locked()
-            return {"ok": True, "job": _public_job(job), "message": dict(msg)}
+            return {
+                "ok": True,
+                "job": _public_job(job),
+                "message": dict(msg),
+                "relay_jobs": relay_jobs,
+            }
+
+    def stop_chain(self, chain_id: Any, *, stopped_by: Any = "human") -> dict[str, Any]:
+        """Stop an active relay chain and cancel its queued jobs."""
+        cid_chain = str(chain_id or "").strip()
+        if not cid_chain:
+            raise ValueError("chain_id 不能为空")
+        clean_actor = _clean_single_line(stopped_by or "human", MAX_SENDER_CHARS) or "human"
+        ts = _utc_iso()
+
+        with self._cond:
+            chain = self._chains.get(cid_chain)
+            if chain is None:
+                raise KeyError(f"unknown chain_id: {cid_chain!r}")
+            chain["stopped"] = True
+            chain["stopped_by"] = clean_actor
+            cancelled = 0
+            for job in self._jobs:
+                if job.get("chain_id") == cid_chain and job["status"] == "queued":
+                    job["status"] = "cancelled"
+                    job["updated_at"] = ts
+                    job["error"] = "已由人类手动停止接力"
+                    cancelled += 1
+            self._bump_locked()
+            return {
+                "ok": True,
+                "chain_id": cid_chain,
+                "stopped": True,
+                "cancelled_jobs": cancelled,
+            }
+
+    def stop_channel_relays(self, channel_id: Any, *, stopped_by: Any = "human") -> dict[str, Any]:
+        """Stop all active relay chains in ``channel_id`` and cancel queued jobs in that channel."""
+        cid = normalize_channel_id(channel_id)
+        clean_actor = _clean_single_line(stopped_by or "human", MAX_SENDER_CHARS) or "human"
+        ts = _utc_iso()
+
+        with self._cond:
+            if cid not in self._channels:
+                raise KeyError(f"频道 #{cid} 不存在")
+            stopped_chains: list[str] = []
+            seen_chains: set[str] = set()
+            cancelled = 0
+            for job in self._jobs:
+                if job["channel_id"] != cid:
+                    continue
+                if job["status"] in ("queued", "thinking"):
+                    jc = str(job.get("chain_id") or "")
+                    if jc and jc in self._chains:
+                        self._chains[jc]["stopped"] = True
+                        self._chains[jc]["stopped_by"] = clean_actor
+                        if jc not in seen_chains:
+                            seen_chains.add(jc)
+                            stopped_chains.append(jc)
+                if job["status"] == "queued":
+                    job["status"] = "cancelled"
+                    job["updated_at"] = ts
+                    job["error"] = "已由人类手动停止接力"
+                    cancelled += 1
+            self._bump_locked()
+            return {
+                "ok": True,
+                "channel_id": cid,
+                "stopped_chains": stopped_chains,
+                "cancelled_jobs": cancelled,
+            }
+
+    def continue_relay(
+        self,
+        message_id: int,
+        *,
+        extra_hops: Any = 2,
+        requester: Any = "human",
+    ) -> dict[str, Any]:
+        """Grant additional relay hops for a capped agent message and dispatch its pending targets."""
+        if isinstance(message_id, bool) or not isinstance(message_id, int):
+            raise ValueError("message_id 必须是整数")
+        if isinstance(extra_hops, bool):
+            raise ValueError("extra_hops must be an integer")
+        try:
+            hops = max(1, min(int(extra_hops), 4))
+        except (TypeError, ValueError):
+            raise ValueError("extra_hops must be an integer") from None
+
+        now = time.monotonic()
+        ts = _utc_iso()
+
+        with self._cond:
+            target_msg: dict[str, Any] | None = None
+            target_cid = ""
+            for cid, bucket in self._messages_by_channel.items():
+                found = next((m for m in bucket if m.get("id") == message_id), None)
+                if found is not None:
+                    target_msg = found
+                    target_cid = cid
+                    break
+
+            if target_msg is None:
+                raise KeyError(f"message #{message_id} 不存在")
+            if target_msg.get("sender_type") != "agent":
+                raise ValueError("仅 Agent 回复消息支持继续接力")
+
+            aid = str(target_msg.get("agent_id") or "")
+            targets = list(target_msg.get("capped_targets") or [])
+            if not targets:
+                raw_m = extract_mentions(str(target_msg.get("text") or ""), ignore_code=True)
+                targets = [t for t in raw_m if t != aid and t in self._agents]
+            if not targets:
+                raise ValueError("该消息中没有可继续接力的目标 Agent")
+
+            ch = self._channels.get(target_cid)
+            if ch is None:
+                raise KeyError(f"频道 #{target_cid} 不存在")
+
+            msg_depth = int(target_msg.get("relay_depth") or 0)
+            chain_id = str(target_msg.get("chain_id") or f"chain-{message_id}")
+            chain = self._chains.get(chain_id)
+            if chain is None:
+                chain = {
+                    "chain_id": chain_id,
+                    "channel_id": target_cid,
+                    "origin_message_id": message_id,
+                    "max_relay_depth": msg_depth,
+                    "max_jobs": MAX_JOBS_PER_CHAIN,
+                    "jobs_created": 0,
+                    "stopped": False,
+                    "stopped_by": "",
+                }
+                self._chains[chain_id] = chain
+
+            new_max_depth = max(int(chain.get("max_relay_depth") or 0), msg_depth) + hops
+            chain["stopped"] = False
+            chain["stopped_by"] = ""
+            chain["max_relay_depth"] = new_max_depth
+            chain["max_jobs"] = int(chain.get("max_jobs") or MAX_JOBS_PER_CHAIN) + hops * 2
+
+            target_msg["relay_capped"] = False
+            target_msg["relay_cap_reason"] = ""
+            target_msg["capped_targets"] = []
+            target_msg["max_relay_depth"] = new_max_depth
+
+            parent_id = target_msg.get("reply_to")
+            parent_msg = (
+                next(
+                    (m for m in self._messages_by_channel.get(target_cid, []) if m.get("id") == parent_id),
+                    None,
+                )
+                if parent_id is not None
+                else None
+            )
+            reply_ctx = _build_reply_context(parent_msg)
+
+            dispatched: list[dict[str, Any]] = []
+            for tgt in targets[:MAX_TARGETS_PER_AGENT_MSG]:
+                rjob = self._create_dispatch_job_locked(
+                    cid=target_cid,
+                    channel_name=ch.get("name") or target_cid,
+                    msg_id=message_id,
+                    target=tgt,
+                    sender=str(target_msg.get("sender") or f"@{aid}"),
+                    text=str(target_msg.get("text") or ""),
+                    reply_context=reply_ctx,
+                    chain_id=chain_id,
+                    relay_depth=msg_depth + 1,
+                    max_relay_depth=new_max_depth,
+                    triggered_by=str(target_msg.get("sender") or f"@{aid}"),
+                    triggered_by_type="agent",
+                    now=now,
+                    ts=ts,
+                )
+                if rjob is None:
+                    continue
+                if rjob["status"] == "queued":
+                    chain["jobs_created"] = int(chain.get("jobs_created") or 0) + 1
+                dispatched.append(_public_job(rjob))
+
+            self._prune_jobs_locked()
+            self._bump_locked()
+            return {
+                "ok": True,
+                "chain_id": chain_id,
+                "max_relay_depth": new_max_depth,
+                "requester": _clean_single_line(requester or "human", MAX_SENDER_CHARS),
+                "jobs": dispatched,
+            }
 
     # ------------------------------------------------------------------
     # Snapshot, Search & Export

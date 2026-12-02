@@ -85,10 +85,18 @@ class BridgeTests(unittest.TestCase):
             project_name="Artificial-Desgin-Bench",
             thread_title="BrushArt",
             reply_context={"sender": "alice", "text": "前文上下文"},
+            triggered_by_type="agent",
+            relay_depth=1,
+            max_relay_depth=3,
+            recent_messages=[{"id": 1, "sender": "lead", "text": "前情摘要"}],
+            online_agents=[{"agent_id": "xiaofu", "owner": "XxFChen", "project_name": "ADB", "thread_title": "Eval"}],
         )
         self.assertIn("#adb", prompt)
         self.assertIn("Artificial-Desgin-Bench", prompt)
         self.assertIn("前文上下文", prompt)
+        self.assertIn("前情摘要", prompt)
+        self.assertIn("@xiaofu", prompt)
+        self.assertIn("剩余可接力 2 轮", prompt)
         self.assertIn("严禁修改任何文件", prompt)
 
         # SQLite fallback discovery when `t3 project list` is unavailable.
@@ -251,8 +259,65 @@ class BridgeTests(unittest.TestCase):
                     client.stop_event.set()
                     bt.join(timeout=5.0)
 
-                final_state = bridge.http_json(opener, "GET", f"{hub_url}/api/state?channel=adb")
+                _, final_state = bridge.http_json(opener, "GET", f"{hub_url}/api/state?channel=adb") if False else (0, bridge.http_json(opener, "GET", f"{hub_url}/api/state?channel=adb"))
                 self.assertFalse(final_state["agents"][0]["online"])
+
+                # 2-agent bounded relay loop (agent-a <-> agent-b with max_relay_depth=2).
+                relay_t3 = tdp / "t3_relay"
+                relay_t3.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if args[:2] == ['thread', 'send']:\n"
+                    "    p = sys.stdin.read()\n"
+                    "    if '当前绑定会话：Thread A' in p:\n"
+                    "        print(json.dumps({'reply': 'A收到，请 @agent-b 补充'}))\n"
+                    "    else:\n"
+                    "        print(json.dumps({'reply': 'B收到，请 @agent-a 复核'}))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                relay_t3.chmod(0o755)
+                bridge.http_json(opener, "POST", f"{hub_url}/api/channels", {"name": "relay", "topic": "Relay"})
+                ca = bridge.BridgeClient(
+                    hub_url=hub_url, agent_id="agent-a", owner="A",
+                    thread_id="ta", thread_title="Thread A", channels=["relay"],
+                    t3_bin=str(relay_t3), poll_seconds=1.0, reply_timeout=10.0, heartbeat_interval_s=5.0,
+                )
+                cb = bridge.BridgeClient(
+                    hub_url=hub_url, agent_id="agent-b", owner="B",
+                    thread_id="tb", thread_title="Thread B", channels=["relay"],
+                    t3_bin=str(relay_t3), poll_seconds=1.0, reply_timeout=10.0, heartbeat_interval_s=5.0,
+                )
+                ta = threading.Thread(target=ca.run_forever, daemon=True)
+                tb = threading.Thread(target=cb.run_forever, daemon=True)
+                ta.start()
+                tb.start()
+                try:
+                    for _ in range(50):
+                        rs = bridge.http_json(opener, "GET", f"{hub_url}/api/state?channel=relay")
+                        if sum(1 for a in rs["agents"] if a["online"] and a["agent_id"] in ("agent-a", "agent-b")) == 2:
+                            break
+                        time.sleep(0.05)
+                    bridge.http_json(
+                        opener, "POST", f"{hub_url}/api/messages/send",
+                        {"channel_id": "relay", "sender": "human", "text": "@agent-a 开始对齐", "max_relay_depth": 2},
+                    )
+                    # Expect 1 human + 3 agent replies (depth 0 -> 1 -> 2 -> capped).
+                    for _ in range(100):
+                        rs = bridge.http_json(opener, "GET", f"{hub_url}/api/state?channel=relay")
+                        if len(rs["messages"]) >= 4 and rs["messages"][-1].get("relay_capped"):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(len(rs["messages"]), 4, rs)
+                    self.assertTrue(rs["messages"][-1]["relay_capped"])
+                    self.assertEqual(rs["messages"][-1]["relay_depth"], 2)
+                finally:
+                    ca.stop_event.set()
+                    cb.stop_event.set()
+                    ta.join(timeout=5.0)
+                    tb.join(timeout=5.0)
             finally:
                 srv.shutdown()
                 srv.server_close()
