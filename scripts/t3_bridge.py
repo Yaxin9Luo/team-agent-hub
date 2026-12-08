@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HUB_URL = os.environ.get("TEAM_HUB_URL", "http://10.46.34.250:8000")
+DEFAULT_HUB_URL = os.environ.get("TEAM_HUB_URL", "http://10.24.171.18:8000")
 AGENT_ID_PAT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 CHANNEL_ID_PAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 HEARTBEAT_INTERVAL_S = 10.0

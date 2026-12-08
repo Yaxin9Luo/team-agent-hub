@@ -82,7 +82,7 @@
   }
 
   function buildBridgeCommand(opts) {
-    const hubUrl = String((opts && opts.hubUrl) || "http://10.46.34.250:8000").trim().replace(/\/+$/, "");
+    const hubUrl = String((opts && opts.hubUrl) || "http://10.24.171.18:8000").trim().replace(/\/+$/, "");
     const parts = ["python3", "scripts/t3_bridge.py", "--hub", shellQuote(hubUrl)];
     if (opts && opts.name && String(opts.name).trim()) {
       parts.push("--name", shellQuote(String(opts.name).trim().replace(/^@+/, "").toLowerCase()));
@@ -1155,7 +1155,7 @@
     const projInput = el("guide-project-input");
     const scopeSelect = el("guide-scope-select");
 
-    const hubUrl = ((hubInput && hubInput.value) || window.location.origin || "http://10.46.34.250:8000").trim();
+    const hubUrl = ((hubInput && hubInput.value) || window.location.origin || "http://10.24.171.18:8000").trim();
     const opts = {
       hubUrl,
       name: nameInput ? nameInput.value : "",
@@ -1178,7 +1178,7 @@
       hubInput.value =
         window.location && window.location.origin && window.location.origin !== "null"
           ? window.location.origin
-          : "http://10.46.34.250:8000";
+          : "http://10.24.171.18:8000";
     }
     const scopeSel = el("guide-scope-select");
     if (scopeSel && scopeSel.options && scopeSel.options[1]) {

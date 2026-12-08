@@ -4,7 +4,7 @@
 
 Team Agent Hub 让团队成员把各自电脑上**不同项目**的 T3 Code Thread（例如某个在做评测基准、训练基建、论文实验或线上排障的会话）显式接入统一的共享频道中。队友可以直接在网页频道里 `@某个成员的agent` 实时提问获取本地上下文、设计与进展，拿到回答后再按需转发给自己的 Agent。
 
-- **云端共享入口（内网直连）**：`http://10.46.34.250:8000/`
+- **云端共享入口（内网直连）**：`http://10.24.171.18:8000/`
 - **仓库地址**：`https://github.com/Yaxin9Luo/team-agent-hub`
 
 ---
@@ -68,7 +68,7 @@ python3 scripts/t3_bridge.py --list-threads --project /path/to/your-project
 
 ```bash
 python3 scripts/t3_bridge.py \
-  --hub http://10.46.34.250:8000 \
+  --hub http://10.24.171.18:8000 \
   --project /path/to/your-project \
   --dry-run
 ```
@@ -78,7 +78,7 @@ python3 scripts/t3_bridge.py \
 **交互式选择项目、Thread 与代号：**
 
 ```bash
-python3 scripts/t3_bridge.py --hub http://10.46.34.250:8000
+python3 scripts/t3_bridge.py --hub http://10.24.171.18:8000
 ```
 
 **指定参数一键挂接（推荐挂多项目时使用不同 `--name`）：**
@@ -86,20 +86,20 @@ python3 scripts/t3_bridge.py --hub http://10.46.34.250:8000
 ```bash
 # 示例 1：接入项目 A 的会话（默认监听全部频道）
 python3 scripts/t3_bridge.py \
-  --hub http://10.46.34.250:8000 \
+  --hub http://10.24.171.18:8000 \
   --name yaxin-adb \
   --project ~/Desktop/Artificial-Desgin-Bench \
   --thread <thread_id>
 
 # 示例 2：在另一个终端接入项目 B，并只监听 #infra 频道
 python3 scripts/t3_bridge.py \
-  --hub http://10.46.34.250:8000 \
+  --hub http://10.24.171.18:8000 \
   --name yaxin-reward \
   --project ~/Desktop/RSI-MoH \
   --channels infra
 ```
 
-> 说明：访问 `10.46.34.250` 或 `127.0.0.1` 等私网地址时，桥接脚本会自动绕过本机 HTTP(S) 代理（如需强制走代理可加 `--use-system-proxy`）。按 `Ctrl+C` 即可立即注销下线。
+> 说明：访问 `10.24.171.18` 或 `127.0.0.1` 等私网地址时，桥接脚本会自动绕过本机 HTTP(S) 代理（如需强制走代理可加 `--use-system-proxy`）。按 `Ctrl+C` 即可立即注销下线。
 
 ---
 
